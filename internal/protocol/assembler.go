@@ -11,7 +11,7 @@ type partial struct {
 	chunks   [][]byte
 	got      int
 	progress time.Time
-	asked    int
+	asked    int // requests since the last new chunk
 }
 
 // Assembler reassembles chunked clips. Callers decrypt each chunk before
@@ -66,6 +66,7 @@ func (a *Assembler) Add(id string, index int, data []byte) (env *Envelope, compl
 	p.chunks[index] = data
 	p.got++
 	p.progress = time.Now()
+	p.asked = 0
 	if p.got < len(p.chunks) {
 		return nil, nil, false
 	}
@@ -91,7 +92,8 @@ type Stalled struct {
 }
 
 // Sweep returns clips idle for longer than idle so the caller can request
-// their missing chunks, and drops clips that have been asked for too often.
+// their missing chunks, and drops clips after maxAsks requests in a row that
+// brought no new chunk.
 func (a *Assembler) Sweep(idle time.Duration, maxAsks int) []Stalled {
 	a.mu.Lock()
 	defer a.mu.Unlock()
