@@ -101,6 +101,29 @@ func TestAssemblerSweep(t *testing.T) {
 	}
 }
 
+// A lossy link can need many rounds; only rounds without progress count
+// towards giving up.
+func TestAssemblerSweepKeepsProgressingClip(t *testing.T) {
+	a := NewAssembler(1 << 20)
+	const chunks = 6
+	a.Start(&Envelope{ID: "x", Chunks: chunks}, []byte("0"))
+	for i := 1; i < chunks; i++ {
+		// One request goes unanswered, the next brings a single chunk.
+		for range 2 {
+			if st := a.Sweep(0, 2); len(st) != 1 {
+				t.Fatalf("clip dropped with %d of %d chunks while still progressing", i, chunks)
+			}
+		}
+		_, out, ok := a.Add("x", i, []byte{byte('0' + i)})
+		if ok != (i == chunks-1) {
+			t.Fatalf("chunk %d: complete = %v", i, ok)
+		}
+		if ok && string(out) != "012345" {
+			t.Fatalf("reassembled %q", out)
+		}
+	}
+}
+
 func TestMessageRoundTrip(t *testing.T) {
 	m := &Message{Kind: KindClip, Clip: &Envelope{V: 1, ID: "id", Hash: []byte{1, 2}, Payload: []byte("ct")}}
 	b, err := Encode(m)
