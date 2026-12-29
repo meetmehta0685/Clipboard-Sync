@@ -77,8 +77,6 @@ export function onStored(state: () => void, clips: () => void) {
   });
 }
 
-export const isForgotten = () => localStorage.getItem(STATE) === null;
-
 export function forget() {
   localStorage.removeItem(STATE);
   localStorage.removeItem(CLIPS);

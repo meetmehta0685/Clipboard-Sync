@@ -264,6 +264,7 @@ test("follows what another tab does", () => {
   assert.notEqual(FakeSocket.last, old);
 
   forget();
+  load(); // the other tab has reloaded already
   notifyHere({ key: "clipsync:v2" });
   assert.equal(reloads, 1);
 });
@@ -305,4 +306,12 @@ test("sends a large text again under a new key", () => {
   relay.send(v.rekey);
   welcome();
   assert.equal(relay.received().filter((m) => m.clip).length, 1);
+});
+
+test("keeps the old group's clips below in every tab", () => {
+  relay.send(sealed("old", 2e12, fromText("old"))[0]);
+  const here = FakeSocket.last;
+  new Sync().switchGroup();
+  here.onmessage!({ data: encode(sealed("new", 1e12, fromText("new"))[0]) }); // before the event gets here
+  assert.deepEqual(sync.clips.map((c) => c.text), ["new", "old"]);
 });

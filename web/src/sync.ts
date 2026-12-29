@@ -2,7 +2,7 @@
 // leaves the clipboard to the user.
 import { equal, GroupKeys, openFrom, randomId } from "./crypto.ts";
 import { chunkCount, CHUNK_SIZE, decode, encode, fromText, MAX_CLIP_SIZE, toText, type Bytes, type Chunk, type Device, type Group, type Header, type Message } from "./protocol.ts";
-import { addDevices, load, isForgotten, loadClips, onStored, saveClips, setGroup, update, type Clip } from "./state.ts";
+import { addDevices, load, loadClips, onStored, saveClips, setGroup, update, type Clip } from "./state.ts";
 
 /** Clips kept in the list, and how many of those keep their images and files. */
 const MAX_CLIPS = 100;
@@ -42,9 +42,9 @@ export class Sync {
     setInterval(() => this.#requestMissing(), STALL_AFTER / 2);
     onStored(
       () => {
-        if (isForgotten()) return location.reload();
         const { group } = load();
-        if (group && new GroupKeys(group.key).room !== this.#keys?.room) this.connect();
+        if (!group) location.reload(); // unpaired
+        else if (new GroupKeys(group.key).room !== this.#keys?.room) this.connect();
       },
       () => this.#show(this.#stored()),
     );
