@@ -4,7 +4,7 @@ import { beforeEach, mock, test } from "node:test";
 import { derive, GroupKeys, open, roomName } from "../src/crypto.ts";
 import { chunkCount, CHUNK_SIZE, decode, encode, fromText, toText, type Bytes, type Device, type Header, type Message } from "../src/protocol.ts";
 import { join, parseInvite } from "../src/pair.ts";
-import { forget, load, update } from "../src/state.ts";
+import { forget, load, setGroup, update } from "../src/state.ts";
 import { Sync } from "../src/sync.ts";
 import { vectors as v } from "./vectors.ts";
 
@@ -177,7 +177,7 @@ test("uploads at the pace of the connection", () => {
 
 test("moves to a new group key", () => {
   sync.publish("text", { text: "unsent" });
-  sync.publish("image", { data: new Uint8Array(3) });
+  sync.publish("image", { data: new Uint8Array(CHUNK_SIZE + 1) });
   relay.send({ ack: sync.clips.find((c) => c.data)!.id });
   const old = FakeSocket.last;
   relay.send(v.rekey);
@@ -273,4 +273,36 @@ test("frees every image it no longer shows", (t) => {
   const freed = t.mock.method(URL, "revokeObjectURL");
   for (let i = 25; i > 0; i--) relay.send(sealed(`c${i}`, i, new Uint8Array(1), "image")[0]);
   assert.equal(made.mock.callCount() - freed.mock.callCount(), 20);
+});
+
+/** Joins another group, with its clock at 100, like the Pair button does. */
+function switchGroup() {
+  setGroup({ ...load().group!, key: v.group_key, clock: 100 });
+  sync.switchGroup();
+  welcome();
+  relay.received();
+}
+
+test("keeps the old group's clips out of the new one", () => {
+  sync.publish("image", { data: new Uint8Array(3 * CHUNK_SIZE) });
+  relay.send({ ack: sync.clips[0].id });
+  switchGroup();
+  relay.send(v.rekey); // someone in the new group removed a device
+  welcome();
+  assert.equal(relay.received().filter((m) => m.clip).length, 0);
+});
+
+test("shows the new group's clips above the old one's", () => {
+  for (let i = 1; i <= 100; i++) relay.send(sealed(`c${i}`, 2e12 + i, fromText("x"))[0]); // a device's time is wrong
+  switchGroup();
+  relay.send(sealed("new", 1e12, fromText("new"))[0]);
+  assert.equal(sync.clips[0].text, "new");
+});
+
+test("sends a large text again under a new key", () => {
+  sync.publish("text", { text: "x".repeat(CHUNK_SIZE + 1) });
+  relay.send({ ack: sync.clips[0].id });
+  relay.send(v.rekey);
+  welcome();
+  assert.equal(relay.received().filter((m) => m.clip).length, 1);
 });

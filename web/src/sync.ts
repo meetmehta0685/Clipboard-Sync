@@ -98,8 +98,9 @@ export class Sync {
 
   /** Connects to the group this phone just joined. */
   switchGroup() {
-    // What the old one hasn't received isn't for the new one.
-    this.#save(this.#stored().map((c) => ({ ...c, pending: undefined })));
+    // The old one's clips aren't for the new one. Its clock may be behind, so
+    // they get one that sorts them below whatever comes.
+    this.#save(this.#stored().map((c) => ({ ...c, clock: 0, pending: undefined })));
     this.connect();
   }
 
@@ -207,8 +208,9 @@ export class Sync {
     if (!opened || !group?.devices.some((d) => equal(d.pub, opened.sender))) return;
     const next = decode<Group>(toText(opened.plaintext));
     setGroup(next, Math.max(clock, next.clock));
-    // Whoever hadn't received all of an image or file needs it under the new key.
-    this.#save(this.#stored().map((c) => (c.origin === id && c.data ? { ...c, pending: true } : c)));
+    // Whoever hadn't received all of a large clip needs it under the new key.
+    // Those from before this group have no clock.
+    this.#save(this.#stored().map((c) => (c.origin === id && c.clock > 0 && c.size > CHUNK_SIZE && plaintext(c) ? { ...c, pending: true } : c)));
     this.connect();
   }
 
@@ -263,7 +265,7 @@ export class Sync {
   /** The stored clips, which another tab may have changed, with what only this one has in memory. */
   #stored(): Clip[] {
     const mine = new Map(this.clips.map((c) => [c.id, c]));
-    return loadClips().map((c) => ({ ...c, ...mine.get(c.id), pending: c.pending }));
+    return loadClips().map((c) => ({ ...mine.get(c.id), ...c, pending: c.pending }));
   }
 
   #save(clips: Clip[]) {

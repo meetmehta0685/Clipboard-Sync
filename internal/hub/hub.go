@@ -168,11 +168,12 @@ func (h *Hub) sweep() {
 func (h *Hub) handle(rm *room, from *client, m *protocol.Message) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	// What gets stored must have nothing in it that size doesn't count.
 	switch {
 	case m.Clip != nil, m.Roster != nil, m.Rekey != nil:
-		h.accept(rm, from, m)
+		h.accept(rm, from, &protocol.Message{Clip: m.Clip, Roster: m.Roster, Rekey: m.Rekey})
 	case m.Chunk != nil:
-		h.acceptChunk(rm, from, m)
+		h.acceptChunk(rm, from, &protocol.Message{Chunk: m.Chunk})
 	case m.Need != nil:
 		if msg := rm.find(m.Need.ID); msg == nil {
 			rm.broadcast(from, m) // the clip's sender may have it

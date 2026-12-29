@@ -231,6 +231,14 @@ func TestLimits(t *testing.T) {
 	a, _ := dial(t, url, protocol.Hello{Room: roomA})
 	b, _ := dial(t, url, protocol.Hello{Room: roomB})
 	a.send(&protocol.Message{Clip: &protocol.Clip{ID: "endless", Size: 1 << 60}}) // ignored
+	stowaway := clip("stowaway", 1)
+	stowaway.Join = make([]byte, 100_000)
+	a.send(stowaway)
+	a.recv()
+	if h.mu.Lock(); h.rooms[roomA].stored[0].Join != nil {
+		t.Error("stored something that isn't counted")
+	}
+	h.mu.Unlock()
 	big := &protocol.Message{Chunk: &protocol.Chunk{Index: 1, Payload: make([]byte, 900)}}
 	for i := range 20 {
 		for _, c := range []conn{a, b} {
