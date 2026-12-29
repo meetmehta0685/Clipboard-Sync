@@ -28,7 +28,11 @@ func main() {
 	mux := http.NewServeMux()
 	mux.Handle("GET /ws", hub.New(limits, log))
 	mux.HandleFunc("GET /healthz", func(http.ResponseWriter, *http.Request) {})
-	mux.Handle("GET /", http.FileServer(http.Dir(*web)))
+	app := http.FileServer(http.Dir(*web))
+	mux.HandleFunc("GET /", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-cache") // or phones keep an old app after an upgrade
+		app.ServeHTTP(w, r)
+	})
 	srv := &http.Server{Addr: *addr, Handler: mux, ReadHeaderTimeout: 10 * time.Second}
 
 	log.Info("relay listening", "addr", *addr)

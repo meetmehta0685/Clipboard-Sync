@@ -57,7 +57,6 @@ type Engine struct {
 	transports []transport.Transport
 	clock      int64 // highest Lamport time seen
 	latest     stamp // of the clip last on the clipboard
-	received   map[string]bool
 	partials   map[string]*partial
 	outbox     []*outgoing
 	// unannounced is set until the relay has our latest device list.
@@ -120,7 +119,6 @@ func New(state *config.State, cb clipboard.Clipboard, history *store.Store, conn
 		key:        group.Key,
 		clock:      group.Clock,
 		latest:     stamp{clock: group.Clock},
-		received:   map[string]bool{},
 		partials:   map[string]*partial{},
 		subs:       map[chan Event]bool{},
 	}
@@ -211,7 +209,6 @@ func (e *Engine) SwitchGroup(change func() error) error {
 		return err
 	}
 	e.outbox = nil // not for the new group
-	e.unannounced = false
 	e.clock = e.state.Group().Clock
 	e.latest = stamp{clock: e.clock}
 	e.keyChanged()
@@ -222,9 +219,7 @@ func (e *Engine) SwitchGroup(change func() error) error {
 func (e *Engine) keyChanged() {
 	e.key = e.state.Group().Key
 	e.transports = nil
-	for id := range e.partials { // the rest won't come
-		e.forget(id)
-	}
+	clear(e.partials) // the rest won't come
 	for _, out := range e.outbox {
 		out.acked = false // nobody has it under the new key
 	}
@@ -327,6 +322,9 @@ func (e *Engine) sendCopied() bool {
 
 func (e *Engine) handle(in transport.Incoming) {
 	m := in.Msg
+	if m.Gen != "" && m.Gen != e.relayGen {
+		e.unannounced = true // that relay may not have our device list
+	}
 	switch {
 	case m.Ready:
 		e.catchUp(in.Reply)
@@ -386,7 +384,7 @@ func (e *Engine) catchUp(reply func(*protocol.Message)) {
 }
 
 func (e *Engine) handleClip(c *protocol.Clip, in transport.Incoming) {
-	if e.received[c.ID] || c.Size <= 0 || c.Size > protocol.MaxClipSize {
+	if e.partials[c.ID] != nil || c.Size <= 0 || c.Size > protocol.MaxClipSize {
 		return
 	}
 	first, err := e.key.OpenChunk(c, 0, c.Payload)
@@ -396,10 +394,9 @@ func (e *Engine) handleClip(c *protocol.Clip, in transport.Incoming) {
 	}
 	// Only now is the header known to be genuine.
 	e.advance(c.Clock)
-	if c.Origin == e.state.DeviceID() {
+	if c.Origin == e.state.DeviceID() || e.history.Has(c.ID) {
 		return
 	}
-	e.received[c.ID] = true
 	p := &partial{clip: c, chunks: make([][]byte, c.Chunks()), arrived: time.Now()}
 	p.chunks[0] = first
 	e.partials[c.ID] = p
@@ -437,9 +434,7 @@ func (e *Engine) finish(p *partial, via string) {
 		return
 	}
 	e.log.Info("received clip", "id", clip.ID, "type", clip.Type, "size", clip.Size, "via", via)
-	if !e.record("received", clip, data) {
-		return // it came over another transport, long ago
-	}
+	e.record("received", clip, data)
 
 	if clip.Type == protocol.File { // doesn't go on the clipboard
 		if err := e.saveFile(data); err != nil {
@@ -476,7 +471,7 @@ func (e *Engine) requestMissing() {
 		switch {
 		case time.Since(p.arrived) > giveUpAfter:
 			e.log.Warn("giving up on incomplete clip", "id", id)
-			e.forget(id)
+			delete(e.partials, id)
 			continue
 		case time.Since(p.arrived) < e.stallAfter, time.Since(p.asked) < e.stallAfter:
 			continue
@@ -484,13 +479,6 @@ func (e *Engine) requestMissing() {
 		p.asked = time.Now()
 		e.broadcast(&protocol.Message{Need: &protocol.Need{ID: id, Indexes: p.missing()}})
 	}
-}
-
-// forget drops an incomplete clip, so that it can start over if it is sent
-// again.
-func (e *Engine) forget(id string) {
-	delete(e.partials, id)
-	delete(e.received, id)
 }
 
 // AnnounceDevices sends the group this device's list of its members.
@@ -599,27 +587,15 @@ func (e *Engine) handleRekey(box []byte) {
 	}
 }
 
-// record adds a clip to the history and reports whether it wasn't there yet.
-func (e *Engine) record(event string, c *protocol.Clip, data []byte) bool {
+func (e *Engine) record(event string, c *protocol.Clip, data []byte) {
 	clip := store.Clip{ID: c.ID, Origin: c.Origin, Type: c.Type, Created: time.UnixMilli(c.Sent), Data: data}
-	added, err := e.history.Add(clip)
-	if err != nil {
+	if err := e.history.Add(clip); err != nil {
 		e.log.Error("cannot save clip to history", "err", err)
-	} else if !added {
-		return false
 	}
 	e.emit(event, clip.Preview(200))
-	return true
 }
 
 func (e *Engine) housekeep() {
-	// Duplicates usually arrive within seconds, over another transport. The
-	// history catches the rest.
-	for id := range e.received {
-		if e.partials[id] == nil {
-			delete(e.received, id)
-		}
-	}
 	s := e.state.Settings()
 	var cutoff time.Time
 	if s.HistoryDays > 0 {

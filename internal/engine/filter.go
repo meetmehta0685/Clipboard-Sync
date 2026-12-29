@@ -42,12 +42,16 @@ func blocked(c clipboard.Content, s config.Settings) string {
 			return "looks like a " + p.name
 		}
 	}
-	for _, m := range cardNumber.FindAll(c.Data, -1) {
-		if luhn(m) {
+	for rest := c.Data; ; {
+		at := cardNumber.FindIndex(rest)
+		if at == nil {
+			return ""
+		}
+		if luhn(rest[at[0]:at[1]]) {
 			return "looks like a card number"
 		}
+		rest = rest[at[0]+4:] // it may start after the first digits, which could be a year
 	}
-	return ""
 }
 
 // luhn verifies a card number's check digit.

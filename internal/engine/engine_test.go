@@ -446,7 +446,12 @@ func TestCatchesUpWithTheRelay(t *testing.T) {
 	if got := handle(protocol.Message{Ready: true}); len(got) != 0 {
 		t.Fatalf("repeated %d messages", len(got))
 	}
-	// Under a new key nobody has them.
+	// The relay restarted and has nothing.
+	if got := handle(protocol.Message{Ready: true, Gen: "new"}); len(got) != 1 || got[0].Roster == nil {
+		t.Fatalf("sent %d messages to a new relay", len(got))
+	}
+	handle(protocol.Message{Ack: protocol.RosterAck, Gen: "new"})
+	// Under a new key nobody has the clips.
 	d.mu.Lock()
 	err = d.changeKey(config.Group{Key: crypto.NewGroupKey(), Devices: d.state.Group().Devices})
 	d.mu.Unlock()
@@ -510,7 +515,6 @@ func TestFilesAreSavedOnceWhateverTheirAge(t *testing.T) {
 	clip := protocol.Clip{ID: "file", Origin: a.state.DeviceID(), Clock: 3, Type: protocol.File, Size: 9, Sent: time.Now().UnixMilli()}
 	msgs := a.sealAll(clip, []byte("n.txt\x00abc"))
 	b.receiveAll(msgs)
-	b.housekeep()
 	b.receiveAll(msgs) // the relay came back hours later
 	files, _ := os.ReadDir(b.state.Settings().DownloadDir)
 	if len(files) != 1 || files[0].Name() != "n.txt" {

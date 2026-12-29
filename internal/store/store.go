@@ -60,7 +60,8 @@ func Open(path string, key []byte) (*Store, error) {
 		type    TEXT NOT NULL,
 		created INTEGER NOT NULL,
 		data    BLOB NOT NULL
-	)`); err != nil {
+	);
+	CREATE INDEX IF NOT EXISTS newest ON clips (created)`); err != nil {
 		db.Close()
 		return nil, err
 	}
@@ -70,15 +71,16 @@ func Open(path string, key []byte) (*Store, error) {
 // Close closes the database.
 func (s *Store) Close() error { return s.db.Close() }
 
-// Add inserts a clip and reports whether it is new.
-func (s *Store) Add(c Clip) (added bool, err error) {
-	res, err := s.db.Exec(`INSERT OR IGNORE INTO clips (id, origin, type, created, data) VALUES (?, ?, ?, ?, ?)`,
+// Add inserts a clip.
+func (s *Store) Add(c Clip) error {
+	_, err := s.db.Exec(`INSERT INTO clips (id, origin, type, created, data) VALUES (?, ?, ?, ?, ?)`,
 		c.ID, c.Origin, c.Type, c.Created.UnixMilli(), crypto.Seal(s.key, c.Data, []byte(c.ID)))
-	if err != nil {
-		return false, err
-	}
-	n, err := res.RowsAffected()
-	return n > 0, err
+	return err
+}
+
+// Has reports whether there is a clip with exactly this ID.
+func (s *Store) Has(id string) bool {
+	return s.db.QueryRow(`SELECT 1 FROM clips WHERE id = ?`, id).Scan(new(int)) == nil
 }
 
 const newestFirst = ` ORDER BY created DESC, rowid DESC`

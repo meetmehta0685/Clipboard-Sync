@@ -27,11 +27,14 @@ func TestStore(t *testing.T) {
 		{ID: "AD4", Type: protocol.Text, Data: []byte("quick again")},
 	} {
 		c.Origin, c.Created = "dev", now.Add(time.Duration(i)*time.Hour)
-		if added, err := s.Add(c); err != nil || !added {
-			t.Fatal(added, err)
+		if s.Has(c.ID) {
+			t.Fatal("has a clip before it was added")
 		}
-		if added, err := s.Add(c); err != nil || added {
-			t.Fatal("added twice", err)
+		if err := s.Add(c); err != nil {
+			t.Fatal(err)
+		}
+		if !s.Has(c.ID) || s.Has(c.ID[:2]) {
+			t.Fatal("doesn't know what it has")
 		}
 	}
 	ids := func(limit int, search string) (ids []string) {

@@ -25,7 +25,7 @@ export function App({ sync }: { sync: Sync }) {
     return (
       <div className="book">
         <Masthead />
-        {link ? <Pairing link={link} sync={sync} onClose={close} /> : <Onboarding onLink={setLink} />}
+        {link ? <Pairing key={link} link={link} sync={sync} onClose={close} /> : <Onboarding onLink={setLink} />}
       </div>
     );
   }

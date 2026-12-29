@@ -74,7 +74,7 @@ export function Book({ sync }: { sync: Sync }) {
       if (clip.type === "image") await navigator.clipboard.write([new ClipboardItem({ "image/png": new Blob([clip.data!], { type: "image/png" }) })]);
       else await navigator.clipboard.writeText(clip.text!);
     } catch {
-      throw new Error("The browser didn’t allow copying. Long-press the clip to copy it instead.");
+      throw new Error("The browser didn’t allow copying.");
     }
     setStamp({ id: clip.id, label: "COPIED" });
   }
@@ -182,7 +182,7 @@ function Leaf({ clip, from, isNew, stamp, onCopy }: LeafProps) {
           <FileDown size={22} aria-hidden /> {text}
         </span>
       )}
-      {gone && <span className="leaf-hint">This {type} was only kept until you closed the app ({size(clip.size)})</span>}
+      {gone && <span className="leaf-hint">{clip.pending ? "Not sent: the app was closed too early" : `No longer on this phone (${size(clip.size)})`}</span>}
       {clip.pending && !gone && <span className="leaf-hint">Waiting for the relay…</span>}
     </>
   );
