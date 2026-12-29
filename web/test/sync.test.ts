@@ -232,6 +232,12 @@ test("forgets the oldest clips and images", () => {
   assert.equal(sync.clips.at(-1)!.id, "c2");
 });
 
+test("shows new clips first even if a device's time is wrong", () => {
+  for (let i = 1; i <= 100; i++) relay.send(sealed(`c${i}`, 2e12 + i, fromText("x"))[0]);
+  sync.publish("text", { text: "mine" }); // our time is behind
+  assert.equal(sync.clips[0].text, "mine");
+});
+
 test("follows what another tab does", () => {
   relay.send(sealed("a", 1, fromText("one"))[0]);
   relay.send(sealed("i", 2, new Uint8Array(3), "image")[0]);

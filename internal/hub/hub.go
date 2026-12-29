@@ -197,6 +197,11 @@ func (h *Hub) accept(rm *room, from *client, m *protocol.Message) {
 			return
 		}
 		if old := rm.find(m.Clip.ID); old != nil {
+			if old.missing() != nil {
+				// Some may have given up on it. It isn't numbered, so that
+				// it doesn't set their cursors back.
+				rm.broadcast(from, &protocol.Message{Clip: old.Clip})
+			}
 			rm.answer(from, old)
 			return
 		}
@@ -228,7 +233,7 @@ func (h *Hub) acceptChunk(rm *room, from *client, m *protocol.Message) {
 
 // answer tells a message's sender that we have it, or what is missing.
 func (rm *room) answer(to *client, m *message) {
-	reply := &protocol.Message{Seq: m.Seq, Gen: rm.gen}
+	reply := &protocol.Message{Seq: rm.seq, Gen: rm.gen} // it was sent everything until now
 	if m.Roster != nil {
 		reply.Ack = protocol.RosterAck
 	} else if m.Clip != nil {

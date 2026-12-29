@@ -135,9 +135,8 @@ func (e *Engine) Run(ctx context.Context) {
 	e.housekeep()
 	e.mu.Unlock()
 
-	inbox := make(chan transport.Incoming, 64)
 	var connections sync.WaitGroup
-	connections.Go(func() { e.runTransports(ctx, inbox) })
+	connections.Go(func() { e.runTransports(ctx) })
 	defer connections.Wait()
 
 	poll := time.NewTicker(e.pollEvery)
@@ -153,8 +152,6 @@ func (e *Engine) Run(ctx context.Context) {
 			return
 		case <-poll.C:
 			step = func() { e.sendCopied() }
-		case in := <-inbox:
-			step = func() { e.handle(in) }
 		case <-sweep.C:
 			step = e.requestMissing
 		case <-hourly.C:
@@ -168,15 +165,18 @@ func (e *Engine) Run(ctx context.Context) {
 
 // runTransports runs the group's transports, replacing them whenever Regroup
 // is called.
-func (e *Engine) runTransports(ctx context.Context, inbox chan<- transport.Incoming) {
+func (e *Engine) runTransports(ctx context.Context) {
 	for ctx.Err() == nil {
 		e.mu.Lock()
-		transports := e.connect(e.key)
+		key := e.key
+		transports := e.connect(key)
 		e.transports = transports
 		e.mu.Unlock()
 
 		session, cancel := context.WithCancel(ctx)
+		inbox := make(chan transport.Incoming, 64)
 		var running sync.WaitGroup
+		running.Go(func() { e.handleAll(session, key, inbox) })
 		for _, t := range transports {
 			running.Go(func() {
 				if err := t.Run(session, inbox); session.Err() == nil {
@@ -190,6 +190,24 @@ func (e *Engine) runTransports(ctx context.Context, inbox chan<- transport.Incom
 		}
 		cancel()
 		running.Wait()
+	}
+}
+
+// handleAll handles the messages of a group until ctx ends.
+func (e *Engine) handleAll(ctx context.Context, key crypto.GroupKey, inbox <-chan transport.Incoming) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case in := <-inbox:
+			e.mu.Lock()
+			// An old group's relay acknowledging a clip says nothing about
+			// the new one.
+			if bytes.Equal(key, e.key) {
+				e.handle(in)
+			}
+			e.mu.Unlock()
+		}
 	}
 }
 
@@ -233,20 +251,19 @@ func (e *Engine) broadcast(m *protocol.Message) {
 	}
 }
 
-// Send sends a clip to the other devices and returns its ID. It doesn't touch
-// the local clipboard.
-func (e *Engine) Send(typ string, data []byte) (id string, err error) {
+// Send sends a clip to the other devices. It doesn't touch the local clipboard.
+func (e *Engine) Send(typ string, data []byte) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	return e.send(typ, data)
 }
 
-func (e *Engine) send(typ string, data []byte) (id string, err error) {
+func (e *Engine) send(typ string, data []byte) error {
 	if len(data) == 0 {
-		return "", errors.New("nothing to send")
+		return errors.New("nothing to send")
 	}
 	if len(data) > protocol.MaxClipSize {
-		return "", fmt.Errorf("%d bytes is over the limit of %d", len(data), protocol.MaxClipSize)
+		return fmt.Errorf("%d bytes is over the limit of %d", len(data), protocol.MaxClipSize)
 	}
 	clip := protocol.Clip{
 		ID:     rand.Text(),
@@ -268,7 +285,7 @@ func (e *Engine) send(typ string, data []byte) (id string, err error) {
 	}
 	e.record("sent", &clip, data)
 	e.broadcast(e.sealHeader(out))
-	return clip.ID, nil
+	return nil
 }
 
 // sealHeader encrypts the message that announces a clip. It has the first
@@ -315,7 +332,7 @@ func (e *Engine) sendCopied() bool {
 		e.log.Info("not syncing clip", "reason", reason)
 		return false
 	}
-	if _, err := e.send(c.Type, c.Data); err != nil {
+	if err := e.send(c.Type, c.Data); err != nil {
 		e.log.Error("cannot send clip", "err", err)
 		return false
 	}

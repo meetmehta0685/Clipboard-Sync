@@ -297,7 +297,7 @@ func TestImageSurvivesChunkLoss(t *testing.T) {
 	run(t, devices, net)
 	image := make([]byte, 20*protocol.ChunkSize+1)
 	_, _ = rand.Read(image)
-	if _, err := devices[0].Send(protocol.Image, image); err != nil {
+	if err := devices[0].Send(protocol.Image, image); err != nil {
 		t.Fatal(err)
 	}
 	eventually(t, "the image", func() bool {
@@ -340,7 +340,7 @@ func TestRemoveDevice(t *testing.T) {
 		t.Error("c got the new key")
 	}
 	eventually(t, "b to get a clip under the new key", func() bool {
-		_, _ = a.Send(protocol.Text, []byte("without c"))
+		_ = a.Send(protocol.Text, []byte("without c"))
 		return b.cb.text() == "without c"
 	})
 	if c.cb.text() != "" {
@@ -383,13 +383,59 @@ func TestRekeyIsCheckedAgainstTheGroup(t *testing.T) {
 	}
 }
 
+// script is a transport that receives the given messages.
+type script []*protocol.Message
+
+func (s script) Name() string           { return "script" }
+func (s script) Connected() bool        { return true }
+func (s script) Send(*protocol.Message) {}
+
+func (s script) Run(ctx context.Context, inbox chan<- transport.Incoming) error {
+	for _, m := range s {
+		select {
+		case inbox <- transport.Incoming{Msg: m, Reply: s.Send}:
+		case <-ctx.Done():
+		}
+	}
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+func TestLateAckFromTheOldGroupIsIgnored(t *testing.T) {
+	devices := newGroup(t, []string{"a", "b"})
+	a, b := devices[0], devices[1]
+	if err := b.Send(protocol.Text, []byte("copied during the rekey")); err != nil {
+		t.Fatal(err)
+	}
+	next, _ := json.Marshal(config.Group{Key: crypto.NewGroupKey(), Devices: b.state.Group().Devices})
+	box, err := crypto.SealTo(a.state.Identity, b.state.Identity.PublicKey().Bytes(), next, rekeyContext(b.key))
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := b.key
+	moved := make(chan bool)
+	reconnected := sync.OnceFunc(func() { close(moved) })
+	b.connect = func(key crypto.GroupKey) []transport.Transport {
+		if !bytes.Equal(key, old) {
+			reconnected()
+			return nil
+		}
+		return []transport.Transport{script{{Rekey: box}, {Ack: b.outbox[0].clip.ID}}}
+	}
+	run(t, devices[1:])
+	<-moved
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.outbox[0].acked {
+		t.Error("the new group won't get the clip")
+	}
+}
+
 func TestSwitchGroupAdoptsItsClock(t *testing.T) {
 	devices := newGroup(t, []string{"a", "b"})
 	a, b := devices[0], devices[1]
-	for range 5 { // b used to be alone
-		if _, err := b.Send(protocol.Text, []byte("solo")); err != nil {
-			t.Fatal(err)
-		}
+	if err := b.Send(protocol.Text, []byte("solo")); err != nil { // b used to be alone
+		t.Fatal(err)
 	}
 	if err := b.SwitchGroup(func() error { return b.state.JoinGroup(a.state.Group()) }); err != nil {
 		t.Fatal(err)
@@ -425,11 +471,11 @@ func TestCatchesUpWithTheRelay(t *testing.T) {
 		d.handle(transport.Incoming{Msg: &m, Reply: func(m *protocol.Message) { replies = append(replies, m) }})
 		return replies
 	}
-	first, err := d.Send(protocol.Image, make([]byte, protocol.ChunkSize+1))
+	err := errors.Join(d.Send(protocol.Image, make([]byte, protocol.ChunkSize+1)), d.Send(protocol.Text, []byte("hi")))
 	if err != nil {
 		t.Fatal(err)
 	}
-	second, _ := d.Send(protocol.Text, []byte("hi"))
+	first, second := d.outbox[0].clip.ID, d.outbox[1].clip.ID
 	d.AnnounceDevices()
 
 	handle(protocol.Message{Ack: second})
@@ -598,12 +644,11 @@ func TestPauseAndFilter(t *testing.T) {
 
 func TestCopyFromHistory(t *testing.T) {
 	d := newGroup(t, []string{"a"})[0]
-	id, err := d.Send(protocol.Text, []byte("old"))
-	if err != nil {
+	if err := d.Send(protocol.Text, []byte("old")); err != nil {
 		t.Fatal(err)
 	}
 	d.cb.copyText("new")
-	if err := d.Copy(id[:8]); err != nil {
+	if err := d.Copy(d.clips(t)[0].ID[:8]); err != nil {
 		t.Fatal(err)
 	}
 	d.sendCopied()
@@ -615,7 +660,7 @@ func TestCopyFromHistory(t *testing.T) {
 func TestSendLimits(t *testing.T) {
 	d := newGroup(t, []string{"a"})[0]
 	for _, size := range []int{0, protocol.MaxClipSize + 1} {
-		if _, err := d.Send(protocol.Text, make([]byte, size)); err == nil {
+		if err := d.Send(protocol.Text, make([]byte, size)); err == nil {
 			t.Errorf("sent %d bytes", size)
 		}
 	}

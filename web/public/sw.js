@@ -16,7 +16,7 @@ self.addEventListener("fetch", (e) => {
       // A computer that is asleep doesn't answer at all, so don't wait long.
       const signal = saved && AbortSignal.timeout(3_000);
       // A page's query may hold shared text, which the relay must not see.
-      const res = await fetch(e.request.mode === "navigate" ? pathname : e.request, { signal }).catch(() => Response.error());
+      const res = await fetch(e.request.mode === "navigate" ? new Request(pathname, { redirect: "manual" }) : e.request, { signal }).catch(() => Response.error());
       if (res.ok) e.waitUntil(cache.put(pathname, res.clone()));
       // A proxy in front of a stopped relay answers with an error of its own.
       const failed = res.type === "error" || res.status >= 500;

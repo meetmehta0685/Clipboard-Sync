@@ -246,7 +246,6 @@ code {
 }
 
 .leaf-text {
-  margin: 0;
   font-size: 1.0625rem;
   overflow-wrap: anywhere;
   white-space: pre-wrap;
@@ -295,11 +294,6 @@ code {
     filter: blur(2.5px);
     opacity: 0.45;
     transform: translateY(-3px);
-  }
-  to {
-    filter: blur(0);
-    opacity: 1;
-    transform: none;
   }
 }
 
@@ -439,9 +433,6 @@ p.error {
 }
 
 .devices li {
-  display: flex;
-  justify-content: space-between;
-  gap: 12px;
   padding: 10px 0;
   border-bottom: 1px solid var(--rule);
 }

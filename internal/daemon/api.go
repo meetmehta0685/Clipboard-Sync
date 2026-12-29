@@ -89,9 +89,9 @@ func (d *daemon) handler() http.Handler {
 			return nil, err
 		}
 		if name := r.URL.Query().Get("file"); name != "" {
-			return d.engine.Send(protocol.File, append([]byte(name+"\x00"), data...))
+			return nil, d.engine.Send(protocol.File, append([]byte(name+"\x00"), data...))
 		}
-		return d.engine.Send(protocol.Text, data)
+		return nil, d.engine.Send(protocol.Text, data)
 	})
 
 	handle("GET /devices", func(*http.Request) (any, error) { return d.state.Group().Devices, nil })

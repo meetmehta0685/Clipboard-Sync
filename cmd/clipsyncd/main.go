@@ -185,7 +185,7 @@ func (c cli) status(ctx context.Context) error {
 		fmt.Printf("  %-7s %s\n", name+":", connection)
 	}
 	if s.Skipped > 0 {
-		fmt.Printf("  kept back %d clips that looked secret or were too large\n", s.Skipped)
+		fmt.Printf("  kept back %d clips; the log says why\n", s.Skipped)
 	}
 	return nil
 }

@@ -96,6 +96,18 @@ func TestAddDevicesKeepsNewest(t *testing.T) {
 	}
 }
 
+func TestRenameAfterJoiningThroughAFastClock(t *testing.T) {
+	s := load(t, t.TempDir())
+	me, _ := s.Device(s.DeviceID())
+	me.Added = time.Now().Add(time.Hour)
+	if err := errors.Join(s.JoinGroup(Group{Key: crypto.NewGroupKey(), Devices: []Device{me}}), s.Set("name", "new")); err != nil {
+		t.Fatal(err)
+	}
+	if d, _ := s.Device(me.ID); d.Name != "new" {
+		t.Errorf("the group still says %q", d.Name)
+	}
+}
+
 func TestRelayCursor(t *testing.T) {
 	s := load(t, t.TempDir())
 	for _, step := range []struct {

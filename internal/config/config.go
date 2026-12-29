@@ -188,7 +188,12 @@ func (s *State) Set(key, value string) error {
 	}
 	s.file.Settings = next
 	if key == "name" {
-		s.upsert(s.self())
+		me := s.self()
+		// Whoever added us may have had a clock that is ahead of ours.
+		if old := s.file.Devices[s.index(me.ID)].Added; !me.Added.After(old) {
+			me.Added = old.Add(time.Millisecond)
+		}
+		s.upsert(me)
 	}
 	return s.save()
 }
@@ -214,11 +219,15 @@ func (s *State) Group() Group {
 func (s *State) Device(id string) (Device, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	i := slices.IndexFunc(s.file.Devices, func(d Device) bool { return d.ID == id })
+	i := s.index(id)
 	if i < 0 {
 		return Device{}, false
 	}
 	return s.file.Devices[i], true
+}
+
+func (s *State) index(id string) int {
+	return slices.IndexFunc(s.file.Devices, func(d Device) bool { return d.ID == id })
 }
 
 // self describes this device as of now.
@@ -228,7 +237,7 @@ func (s *State) self() Device {
 
 // upsert adds a device, or updates it if d is newer than what is known.
 func (s *State) upsert(d Device) (changed bool) {
-	i := slices.IndexFunc(s.file.Devices, func(x Device) bool { return x.ID == d.ID })
+	i := s.index(d.ID)
 	switch {
 	case i < 0:
 		s.file.Devices = append(s.file.Devices, d)

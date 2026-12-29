@@ -41,7 +41,7 @@ type Transport struct {
 
 	mu      sync.Mutex
 	addrs   map[string][]string // discovered host:ports, by device ID
-	dialing map[string]bool     // by device ID
+	dialing map[string]bool     // or connected as the dialer, by device ID
 	peers   map[string]*peer    // connected, by device ID
 }
 
@@ -161,7 +161,7 @@ func (t *Transport) dialLoop(ctx context.Context, inbox chan<- transport.Incomin
 	for ctx.Err() == nil {
 		t.mu.Lock()
 		for id, addrs := range t.addrs {
-			if t.DeviceID < id && t.peers[id] == nil && !t.dialing[id] {
+			if t.DeviceID < id && !t.dialing[id] {
 				t.dialing[id] = true
 				go t.dial(ctx, id, addrs, inbox)
 			}

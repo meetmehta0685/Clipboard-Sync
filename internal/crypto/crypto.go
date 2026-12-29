@@ -28,8 +28,8 @@ import (
 // KeySize is the size of every key, symmetric or X25519.
 const KeySize = 32
 
-// ErrDecrypt means a message is corrupt, forged or meant for someone else.
-var ErrDecrypt = errors.New("message authentication failed")
+// errDecrypt means a message is corrupt, forged or meant for someone else.
+var errDecrypt = errors.New("message authentication failed")
 
 // NewIdentity generates a device's X25519 keypair.
 func NewIdentity() *ecdh.PrivateKey {
@@ -71,12 +71,12 @@ func Seal(key, plaintext, aad []byte) []byte {
 // Open decrypts a box made by Seal.
 func Open(key, box, aad []byte) ([]byte, error) {
 	if len(box) < chacha20poly1305.NonceSizeX {
-		return nil, ErrDecrypt
+		return nil, errDecrypt
 	}
 	nonce, ct := box[:chacha20poly1305.NonceSizeX], box[chacha20poly1305.NonceSizeX:]
 	pt, err := aead(key).Open(nil, nonce, ct, aad)
 	if err != nil {
-		return nil, ErrDecrypt
+		return nil, errDecrypt
 	}
 	return pt, nil
 }
@@ -142,7 +142,7 @@ func SealTo(sender *ecdh.PrivateKey, recipient, plaintext []byte, context string
 // which the caller must check.
 func OpenFrom(me *ecdh.PrivateKey, box []byte, context string) (sender, plaintext []byte, err error) {
 	if len(box) < 2*KeySize {
-		return nil, nil, ErrDecrypt
+		return nil, nil, errDecrypt
 	}
 	header, sealed := box[:2*KeySize], box[2*KeySize:]
 	eph, err := ecdh.X25519().NewPublicKey(header[:KeySize])

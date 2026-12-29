@@ -39,7 +39,7 @@ export class Sync {
   #cursor?: { gen: string; seq: number }; // the last relay message handled
 
   constructor() {
-    setInterval(() => this.requestMissing(), STALL_AFTER / 2);
+    setInterval(() => this.#requestMissing(), STALL_AFTER / 2);
     onStored(
       () => {
         if (isForgotten()) return location.reload();
@@ -86,7 +86,7 @@ export class Sync {
     this.#changed("connecting");
     ws.onopen = () => ws.send(encode({ hello: { room: keys.room, gen, since: seq } } satisfies Message));
     ws.onmessage = (e) => {
-      if (this.#ws === ws) this.handle(decode(e.data));
+      if (this.#ws === ws) this.#handle(decode(e.data));
     };
     ws.onclose = () => {
       if (this.#ws !== ws) return;
@@ -107,7 +107,7 @@ export class Sync {
     this.#ws!.send(encode(m));
   }
 
-  handle(m: Message) {
+  #handle(m: Message) {
     if (m.ready) {
       this.#backoff = 500;
       this.#changed("online");
@@ -185,7 +185,7 @@ export class Sync {
   }
 
   /** Asks for the chunks of clips that stopped arriving. */
-  requestMissing() {
+  #requestMissing() {
     for (const [id, p] of this.#partials) {
       if (this.status !== "online") p.arrived = Date.now(); // nobody to ask, so don't give up
       const idle = Date.now() - p.arrived;
@@ -275,7 +275,7 @@ export class Sync {
     const before = [...this.clips, ...clips];
     this.clips = clips
       .filter((c, i) => clips.findIndex((x) => x.id === c.id) === i)
-      .sort((a, b) => b.sent - a.sent)
+      .sort((a, b) => b.clock - a.clock)
       .slice(0, MAX_CLIPS);
     let media = 0;
     this.clips = this.clips.map((c) => (c.data && !c.pending && ++media > MAX_MEDIA ? { ...c, data: undefined, url: undefined } : c));

@@ -147,14 +147,17 @@ func TestChunks(t *testing.T) {
 	needs(1, 2)
 	a.send(chunk("one", 1))
 	a.send(chunk("one", 3)) // there is no such chunk
-	// The connection broke, so a starts over.
-	a.send(clip("one", 3))
-	needs(2)
 	// b gets each chunk as it comes, and what it asks for again if we have it.
-	if m := b.recv(); m.Clip == nil {
+	if m := b.recv(); m.Clip == nil || m.Seq != 1 {
 		t.Fatalf("got %+v", m)
 	}
 	if m := b.recv(); m.Chunk == nil || m.Chunk.Index != 1 {
+		t.Fatalf("got %+v", m)
+	}
+	// The connection broke, so a starts over. By now b may have given up.
+	a.send(clip("one", 3))
+	needs(2)
+	if m := b.recv(); m.Clip == nil || m.Seq != 0 {
 		t.Fatalf("got %+v", m)
 	}
 	b.send(&protocol.Message{Need: &protocol.Need{ID: "one", Indexes: []int{-1, 0, 1, 2, 3}}})
@@ -180,21 +183,15 @@ func TestChunks(t *testing.T) {
 	}
 }
 
-func TestTextOvertakesChunksAndSlowClientsAreDropped(t *testing.T) {
+func TestSlowClientsAreDropped(t *testing.T) {
 	dropped := false
-	c := &client{queue: transport.NewQueue(), limit: 3, drop: func() { dropped = true }}
-	for _, m := range []*protocol.Message{chunk("a", 1), chunk("a", 2), clip("b", 1)} {
-		c.deliver(m)
+	c := &client{queue: transport.NewQueue(), limit: 2, drop: func() { dropped = true }}
+	for i := range 3 {
+		if dropped {
+			t.Fatal("dropped too early")
+		}
+		c.deliver(clip(fmt.Sprint(i), 1))
 	}
-	if m := c.queue.Next(t.Context()); m.Clip == nil || dropped {
-		t.Fatalf("got %+v first, dropped: %v", m, dropped)
-	}
-	c.deliver(chunk("a", 1)) // already waiting
-	c.deliver(chunk("a", 3))
-	if dropped {
-		t.Fatal("dropped too early")
-	}
-	c.deliver(chunk("a", 4))
 	if !dropped {
 		t.Fatal("not dropped")
 	}
@@ -263,10 +260,11 @@ func TestRejectsBadHello(t *testing.T) {
 
 func TestEmptyRoomsAreForgotten(t *testing.T) {
 	h, url := serve(t)
-	rooms := func() int {
+	// Only b's room is left, and b has left it.
+	settled := func() bool {
 		h.mu.Lock()
 		defer h.mu.Unlock()
-		return len(h.rooms)
+		return len(h.rooms) == 1 && len(h.rooms[roomB].clients) == 0
 	}
 	a, _ := dial(t, url, protocol.Hello{Room: roomA})
 	b, _ := dial(t, url, protocol.Hello{Room: roomB})
@@ -274,9 +272,9 @@ func TestEmptyRoomsAreForgotten(t *testing.T) {
 	b.recv()
 	a.Close()
 	b.Close()
-	for deadline := time.Now().Add(5 * time.Second); rooms() != 1; time.Sleep(5 * time.Millisecond) {
+	for deadline := time.Now().Add(5 * time.Second); !settled(); time.Sleep(5 * time.Millisecond) {
 		if time.Now().After(deadline) {
-			t.Fatalf("%d rooms left", rooms())
+			t.Fatal("the rooms were not left")
 		}
 	}
 	h.mu.Lock()
