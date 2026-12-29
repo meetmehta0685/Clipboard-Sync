@@ -27,6 +27,12 @@ func (e *Engine) saveFile(data []byte) error {
 // like it. name comes from another device, so only its last element is used.
 func saveIn(dir, name string, body []byte) (path string, err error) {
 	name = filepath.Base(strings.ReplaceAll(name, `\`, "/"))
+	name = strings.Map(func(r rune) rune {
+		if r < ' ' || strings.ContainsRune(`<>:"|?*`, r) {
+			return '_' // Windows doesn't allow these
+		}
+		return r
+	}, name)
 	if !filepath.IsLocal(name) || name == "." {
 		name = "clip"
 	}

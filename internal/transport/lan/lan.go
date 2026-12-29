@@ -40,9 +40,9 @@ type Transport struct {
 	Options
 
 	mu      sync.Mutex
-	addrs   map[string]string // discovered host:port, by device ID
-	dialing map[string]bool   // by device ID
-	peers   map[string]*peer  // connected, by device ID
+	addrs   map[string][]string // discovered host:ports, by device ID
+	dialing map[string]bool     // by device ID
+	peers   map[string]*peer    // connected, by device ID
 }
 
 type peer struct {
@@ -52,7 +52,7 @@ type peer struct {
 
 // New creates a LAN transport.
 func New(o Options) *Transport {
-	return &Transport{Options: o, addrs: map[string]string{}, dialing: map[string]bool{}, peers: map[string]*peer{}}
+	return &Transport{Options: o, addrs: map[string][]string{}, dialing: map[string]bool{}, peers: map[string]*peer{}}
 }
 
 func (t *Transport) Name() string { return "lan" }
@@ -145,13 +145,14 @@ func (t *Transport) discovered(e *zeroconf.ServiceEntry) {
 			id = v
 		}
 	}
-	addrs := append(e.AddrIPv4, e.AddrIPv6...)
-	if len(addrs) == 0 {
-		return
+	// Some may belong to virtual networks that we can't reach.
+	var addrs []string
+	for _, ip := range append(e.AddrIPv4, e.AddrIPv6...) {
+		addrs = append(addrs, net.JoinHostPort(ip.String(), fmt.Sprint(e.Port)))
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	t.addrs[id] = net.JoinHostPort(addrs[0].String(), fmt.Sprint(e.Port))
+	t.addrs[id] = addrs
 }
 
 // dialLoop connects to discovered peers. Of any two devices only the one with
@@ -159,10 +160,10 @@ func (t *Transport) discovered(e *zeroconf.ServiceEntry) {
 func (t *Transport) dialLoop(ctx context.Context, inbox chan<- transport.Incoming) {
 	for ctx.Err() == nil {
 		t.mu.Lock()
-		for id, addr := range t.addrs {
+		for id, addrs := range t.addrs {
 			if t.DeviceID < id && t.peers[id] == nil && !t.dialing[id] {
 				t.dialing[id] = true
-				go t.dial(ctx, id, addr, inbox)
+				go t.dial(ctx, id, addrs, inbox)
 			}
 		}
 		t.mu.Unlock()
@@ -173,7 +174,9 @@ func (t *Transport) dialLoop(ctx context.Context, inbox chan<- transport.Incomin
 	}
 }
 
-func (t *Transport) dial(ctx context.Context, id, addr string, inbox chan<- transport.Incoming) {
+// dial tries a peer's addresses in turn and stays connected to the first that
+// works.
+func (t *Transport) dial(ctx context.Context, id string, addrs []string, inbox chan<- transport.Incoming) {
 	defer func() {
 		t.mu.Lock()
 		delete(t.dialing, id)
@@ -181,21 +184,24 @@ func (t *Transport) dial(ctx context.Context, id, addr string, inbox chan<- tran
 	}()
 	key := t.PeerKey(id)
 	if key == nil {
-		return // it left the group
+		return // it left the group, or we haven't heard of it yet
 	}
 	dialer := net.Dialer{Timeout: 3 * time.Second}
-	raw, err := dialer.DialContext(ctx, "tcp", addr)
-	if err != nil {
-		t.Log.Debug("LAN dial failed", "addr", addr, "err", err)
+	for _, addr := range addrs {
+		raw, err := dialer.DialContext(ctx, "tcp", addr)
+		if err != nil {
+			t.Log.Debug("LAN dial failed", "addr", addr, "err", err)
+			continue
+		}
+		defer raw.Close()
+		conn, err := handshake(raw, t.Identity, t.DeviceID, t.Room, key, func(got string, _ []byte) bool { return got == id })
+		if err != nil {
+			t.Log.Debug("LAN handshake failed", "addr", addr, "err", err)
+			continue
+		}
+		t.talk(ctx, conn, inbox)
 		return
 	}
-	defer raw.Close()
-	conn, err := handshake(raw, t.Identity, t.DeviceID, t.Room, key, func(got string, _ []byte) bool { return got == id })
-	if err != nil {
-		t.Log.Debug("LAN handshake failed", "addr", addr, "err", err)
-		return
-	}
-	t.talk(ctx, conn, inbox)
 }
 
 // talk exchanges messages with a peer until the connection fails.

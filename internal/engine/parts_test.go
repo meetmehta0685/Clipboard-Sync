@@ -90,6 +90,7 @@ func TestSaveIn(t *testing.T) {
 		{"../../etc/evil", "evil"},
 		{`..\..\win.ini`, "win.ini"},
 		{"/abs", "abs"},
+		{"What is \"X\"?.pdf", "What is _X__.pdf"},
 		{"..", "clip"},
 		{"", "clip (1)"},
 	} {

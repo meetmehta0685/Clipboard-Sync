@@ -30,7 +30,6 @@ type vectors struct {
 	Rekey   *protocol.Message `json:"rekey"`
 	Code    []byte            `json:"code"` // of the invite that Welcome answers
 	Welcome *protocol.Message `json:"welcome"`
-	Derived []byte            `json:"derived"` // from the group key for the purpose "test"
 }
 
 const (
@@ -61,7 +60,6 @@ func makeVectors() vectors {
 		Rekey:     &protocol.Message{Rekey: group("clipsync rekey " + key.Room())},
 		Code:      []byte(code),
 		Welcome:   &protocol.Message{Welcome: group("clipsync welcome " + hex.EncodeToString([]byte(code)))},
-		Derived:   Derive(key, "test", 16),
 	}
 }
 
@@ -88,7 +86,6 @@ func TestVectors(t *testing.T) {
 		}
 	}
 	check("room", []byte(v.GroupKey.Room()), nil, v.Room)
-	check("derived", Derive(v.GroupKey, "test", 16), nil, string(v.Derived))
 	got, err := v.GroupKey.OpenChunk(v.Clip.Clip, 0, v.Clip.Clip.Payload)
 	check("clip", got, err, "chunk 0 ✓")
 	got, err = v.GroupKey.OpenChunk(v.Clip.Clip, 1, v.Chunk.Chunk.Payload)

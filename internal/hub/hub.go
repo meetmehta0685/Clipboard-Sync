@@ -7,7 +7,6 @@ import (
 	"context"
 	"crypto/rand"
 	"errors"
-	"log/slog"
 	"net/http"
 	"regexp"
 	"slices"
@@ -30,17 +29,12 @@ const (
 	maxBehind = 512
 )
 
-// Limits bounds what the hub stores.
-type Limits struct {
-	RoomMessages int
-	RoomBytes    int
-	TotalBytes   int
-}
+// limits bounds what the hub stores.
+type limits struct{ roomMessages, roomBytes, totalBytes int }
 
 // Hub is the relay server.
 type Hub struct {
-	limits Limits
-	log    *slog.Logger
+	limits limits
 
 	mu    sync.Mutex
 	rooms map[string]*room
@@ -48,8 +42,8 @@ type Hub struct {
 }
 
 // New creates a hub.
-func New(limits Limits, log *slog.Logger) *Hub {
-	return &Hub{limits: limits, log: log, rooms: map[string]*room{}}
+func New() *Hub {
+	return &Hub{limits: limits{50, 64 << 20, 512 << 20}, rooms: map[string]*room{}}
 }
 
 type room struct {
@@ -98,8 +92,7 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer ws.CloseNow()
-	err = h.serve(r.Context(), ws)
-	h.log.Debug("client disconnected", "err", err)
+	_ = h.serve(r.Context(), ws) // clients come and go
 }
 
 var roomName = regexp.MustCompile(`^[0-9a-f]{32}$`)
@@ -255,7 +248,7 @@ func (h *Hub) store(rm *room, msg *message, m *protocol.Message) {
 	msg.bytes += n
 	rm.bytes += n
 	h.bytes += n
-	for len(rm.stored) > 0 && (len(rm.stored) > h.limits.RoomMessages || rm.bytes > h.limits.RoomBytes || h.bytes > h.limits.TotalBytes) {
+	for len(rm.stored) > 0 && (len(rm.stored) > h.limits.roomMessages || rm.bytes > h.limits.roomBytes || h.bytes > h.limits.totalBytes) {
 		oldest := rm.stored[0]
 		rm.stored = slices.Delete(rm.stored, 0, 1)
 		rm.bytes -= oldest.bytes

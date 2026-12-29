@@ -218,7 +218,8 @@ export class Sync {
     const clip: Clip = { id: randomId(), origin, clock: 0, type, size: 0, sent: Date.now(), pending: true, ...content };
     clip.size = plaintext(clip)!.length;
     if (clip.size > MAX_CLIP_SIZE) throw new Error("That is over the limit of 25 MB.");
-    clip.clock = update((s) => s.clock++).clock;
+    // Time makes this clip beat older ones that we haven't received yet.
+    clip.clock = update((s) => (s.clock = Math.max(s.clock + 1, Date.now()))).clock;
     this.#add(clip);
     if (this.status === "online") this.#announce(clip);
     return new Promise((resolve) => this.#sent.set(clip.id, resolve));

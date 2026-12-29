@@ -3,7 +3,6 @@ package hub
 import (
 	"context"
 	"fmt"
-	"log/slog"
 	"net/http/httptest"
 	"slices"
 	"testing"
@@ -19,14 +18,12 @@ const (
 	roomB = "f123456789abcdef0123456789abcdef"
 )
 
-func serve(t *testing.T, limits Limits) (*Hub, string) {
-	h := New(limits, slog.New(slog.DiscardHandler))
+func serve(t *testing.T) (*Hub, string) {
+	h := New()
 	srv := httptest.NewServer(h)
 	t.Cleanup(srv.Close)
 	return h, srv.URL
 }
-
-var roomy = Limits{RoomMessages: 50, RoomBytes: 1 << 20, TotalBytes: 1 << 20}
 
 type conn struct {
 	*relay.Conn
@@ -90,7 +87,7 @@ func clips(replay []*protocol.Message) (ids []string) {
 }
 
 func TestForwardAckAndReplay(t *testing.T) {
-	_, url := serve(t, roomy)
+	_, url := serve(t)
 	a, replay := dial(t, url, protocol.Hello{Room: roomA})
 	if len(replay) != 1 || replay[0].Gen == "" {
 		t.Fatalf("a new room replayed %+v", replay)
@@ -137,7 +134,7 @@ func TestForwardAckAndReplay(t *testing.T) {
 }
 
 func TestChunks(t *testing.T) {
-	_, url := serve(t, roomy)
+	_, url := serve(t)
 	a, _ := dial(t, url, protocol.Hello{Room: roomA})
 	b, _ := dial(t, url, protocol.Hello{Room: roomA})
 	needs := func(want ...int) {
@@ -204,7 +201,8 @@ func TestTextOvertakesChunksAndSlowClientsAreDropped(t *testing.T) {
 }
 
 func TestLimits(t *testing.T) {
-	h, url := serve(t, Limits{RoomMessages: 3, RoomBytes: 4000, TotalBytes: 6000})
+	h, url := serve(t)
+	h.limits = limits{3, 4000, 6000}
 	check := func() {
 		t.Helper()
 		h.mu.Lock()
@@ -251,7 +249,7 @@ func TestLimits(t *testing.T) {
 }
 
 func TestRejectsBadHello(t *testing.T) {
-	_, url := serve(t, roomy)
+	_, url := serve(t)
 	for _, name := range []string{"", "short", roomA + "0", "../" + roomA[3:]} {
 		c, err := relay.Dial(t.Context(), url, &protocol.Hello{Room: name})
 		if err != nil {
@@ -264,7 +262,7 @@ func TestRejectsBadHello(t *testing.T) {
 }
 
 func TestEmptyRoomsAreForgotten(t *testing.T) {
-	h, url := serve(t, roomy)
+	h, url := serve(t)
 	rooms := func() int {
 		h.mu.Lock()
 		defer h.mu.Unlock()

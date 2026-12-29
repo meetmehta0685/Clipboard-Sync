@@ -15,8 +15,8 @@ self.addEventListener("fetch", (e) => {
       if (saved && pathname.includes("/assets/")) return saved; // their names change with their content
       // A computer that is asleep doesn't answer at all, so don't wait long.
       const signal = saved && AbortSignal.timeout(3_000);
-      const res = await fetch(e.request, { signal }).catch(() => Response.error());
-      // By path, because the query may hold text someone shared.
+      // A page's query may hold shared text, which the relay must not see.
+      const res = await fetch(e.request.mode === "navigate" ? pathname : e.request, { signal }).catch(() => Response.error());
       if (res.ok) e.waitUntil(cache.put(pathname, res.clone()));
       // A proxy in front of a stopped relay answers with an error of its own.
       const failed = res.type === "error" || res.status >= 500;

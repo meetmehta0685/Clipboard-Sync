@@ -16,17 +16,13 @@ import (
 func main() {
 	addr := flag.String("addr", ":8787", "listen address")
 	web := flag.String("web", "web/dist", "directory of the built phone app")
-	history := flag.Int("history", 50, "messages to keep per room")
-	roomMB := flag.Int("room-mb", 64, "MiB to keep per room")
-	totalMB := flag.Int("total-mb", 512, "MiB to keep in total")
 	cert := flag.String("tls-cert", "", "TLS certificate file, unless a proxy handles TLS")
 	key := flag.String("tls-key", "", "TLS key file")
 	flag.Parse()
 
 	log := slog.New(slog.NewTextHandler(os.Stderr, nil))
-	limits := hub.Limits{RoomMessages: *history, RoomBytes: *roomMB << 20, TotalBytes: *totalMB << 20}
 	mux := http.NewServeMux()
-	mux.Handle("GET /ws", hub.New(limits, log))
+	mux.Handle("GET /ws", hub.New())
 	mux.HandleFunc("GET /healthz", func(http.ResponseWriter, *http.Request) {})
 	app := http.FileServer(http.Dir(*web))
 	mux.HandleFunc("GET /", func(w http.ResponseWriter, r *http.Request) {

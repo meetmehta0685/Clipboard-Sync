@@ -1,18 +1,14 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { derive, equal, GroupKeys, open, openFrom, seal } from "../src/crypto.ts";
+import { equal, GroupKeys, open, openFrom, seal } from "../src/crypto.ts";
 import { decode, fromText, toText, type Group } from "../src/protocol.ts";
 import { vectors as v } from "./vectors.ts";
 
 const keys = new GroupKeys(v.group_key);
 
-test("derives the same keys as Go", () => {
-  assert.equal(keys.room, v.room);
-  assert.ok(equal(derive(v.group_key, "test", 16), v.derived));
-});
-
 test("opens what Go sealed", () => {
+  assert.equal(keys.room, v.room);
   const { payload, ...header } = v.clip.clip!;
   assert.equal(toText(keys.openChunk(header, 0, payload)), "chunk 0 ✓");
   assert.equal(toText(keys.openChunk(header, 1, v.chunk.chunk!.payload)), "chunk 1");

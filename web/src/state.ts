@@ -11,7 +11,7 @@ export interface State {
   name: string;
   priv: Bytes;
   group?: Group;
-  clock: number; // highest Lamport time seen
+  clock: number; // latest clip time seen
   // The last relay message processed; see protocol.Hello in Go.
   gen: string;
   seq: number;

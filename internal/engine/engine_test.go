@@ -254,7 +254,6 @@ func TestSyncOverTwoNetworks(t *testing.T) {
 	devices := newGroup(t, []string{"a", "b", "c"}, lan, relay)
 	devices[0].cb.copyText("from before the start")
 	run(t, devices, lan, relay)
-	time.Sleep(50 * time.Millisecond) // for the first look at the clipboard
 
 	devices[0].cb.copyText("hello from a")
 	eventually(t, "a's clip", everyoneHas(devices, "hello from a"))
@@ -280,7 +279,6 @@ func TestConcurrentCopiesConverge(t *testing.T) {
 			net.maxDelay = 40 * time.Millisecond
 			devices := newGroup(t, []string{"a", "b", "c"}, net)
 			run(t, devices, net)
-			time.Sleep(50 * time.Millisecond)
 			for i, d := range devices {
 				d.cb.copyText(fmt.Sprint("copy ", i))
 			}
@@ -535,6 +533,17 @@ func TestUnseenCopyBeatsIncomingClip(t *testing.T) {
 	}
 	if clips := b.clips(t); len(clips) != 2 || string(clips[0].Data) != "just copied" {
 		t.Fatal("the user's copy wasn't sent as the newer clip")
+	}
+}
+
+func TestNewCopyBeatsOlderClipsThatArriveLater(t *testing.T) {
+	devices := newGroup(t, []string{"a", "b"})
+	a, b := devices[0], devices[1]
+	b.cb.copyText("copied right after waking up")
+	b.sendCopied()
+	b.receive(a, protocol.Text, time.Now().Add(-time.Minute).UnixMilli(), []byte("copied while b slept"))
+	if b.cb.text() != "copied right after waking up" {
+		t.Fatal("an older clip took over the clipboard")
 	}
 }
 

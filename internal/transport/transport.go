@@ -1,5 +1,6 @@
-// Package transport defines the paths between devices. The engine sends every
-// message on all of them and ignores the duplicates it receives.
+// Package transport defines the paths between devices. The engine announces
+// every clip on all of them and ignores duplicates. Replies go back the way the
+// message came.
 package transport
 
 import (

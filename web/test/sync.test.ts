@@ -142,7 +142,7 @@ test("sends clips again until the relay has them", async () => {
     const [, image, text, ...rest] = relay.received();
     const { payload, ...header } = image.clip!;
     assert.equal(keys.openChunk(header, 0, payload).length, CHUNK_SIZE);
-    assert.equal(text.clip!.clock, 2);
+    assert.equal(text.clip!.clock, 1e12 + 1); // the time, and later than the image
     assert.equal(rest.length, 0);
     relay.send({ need: { id: header.id, indexes: [0, 1, 2] } });
     const chunks = relay.received();
@@ -182,7 +182,7 @@ test("moves to a new group key", () => {
   const old = FakeSocket.last;
   relay.send(v.rekey);
   assert.notEqual(FakeSocket.last, old);
-  assert.equal(load().clock, 100);
+  assert.equal(load().clock, 1e12 + 1); // our clips are later than the group's
   welcome();
   const [hello, ...clips] = relay.received();
   assert.notEqual(hello.hello!.room, v.room);

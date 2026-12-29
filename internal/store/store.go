@@ -124,7 +124,7 @@ func (s *Store) query(limit int, search, where string, args ...any) ([]Clip, err
 			return nil, fmt.Errorf("history entry %s: %w", c.ID, err)
 		}
 		// The contents are encrypted, so SQL can't do the searching.
-		if !strings.Contains(strings.ToLower(string(c.Data)), search) {
+		if search != "" && !strings.Contains(strings.ToLower(string(c.Data)), search) {
 			continue
 		}
 		c.Created = time.UnixMilli(created)

@@ -164,14 +164,12 @@ interface LeafProps {
   onCopy: () => void;
 }
 
-/** One numbered page of the book. The number is the clip's Lamport time. */
 function Leaf({ clip, from, isNew, stamp, onCopy }: LeafProps) {
   const { type, text, url } = clip;
   const gone = type === "text" ? text === undefined : !url;
   const body = (
     <>
       <span className="leaf-meta">
-        <span className="leaf-no">No. {String(clip.clock).padStart(4, "0")}</span>
         <span>{from}</span>
         <time className="leaf-age">{age(clip.sent)}</time>
       </span>

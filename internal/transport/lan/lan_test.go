@@ -44,7 +44,7 @@ func start(t *testing.T, id, room string, trusted identities) device {
 func (d device) discover(other device) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	d.addrs[other.DeviceID] = other.addr
+	d.addrs[other.DeviceID] = []string{"127.0.0.1:1", other.addr} // nothing listens on the first
 }
 
 func (d device) waitConnected(t *testing.T) {

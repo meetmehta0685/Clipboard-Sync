@@ -1,9 +1,10 @@
 // Package engine is the core of sync. It sends what the user copies to the
 // group and puts what arrives on the clipboard.
 //
-// Clips are ordered by a Lamport clock, with ties broken by device ID. The
-// highest one wins on every device, so all clipboards converge whatever order
-// messages arrive in.
+// Clips are ordered by a hybrid logical clock: the time, but always later than
+// any clip the device has seen. Ties are broken by device ID. The latest wins
+// on every device, so all clipboards converge whatever order messages arrive
+// in.
 package engine
 
 import (
@@ -55,7 +56,7 @@ type Engine struct {
 	skipped    int
 	key        crypto.GroupKey
 	transports []transport.Transport
-	clock      int64 // highest Lamport time seen
+	clock      int64 // latest clip time seen
 	latest     stamp // of the clip last on the clipboard
 	partials   map[string]*partial
 	outbox     []*outgoing
@@ -209,15 +210,15 @@ func (e *Engine) SwitchGroup(change func() error) error {
 		return err
 	}
 	e.outbox = nil // not for the new group
-	e.clock = e.state.Group().Clock
+	e.groupChanged()
 	e.latest = stamp{clock: e.clock}
-	e.keyChanged()
 	return nil
 }
 
-// keyChanged moves the engine to the group key in its state.
-func (e *Engine) keyChanged() {
-	e.key = e.state.Group().Key
+// groupChanged moves the engine to the group in its state.
+func (e *Engine) groupChanged() {
+	g := e.state.Group()
+	e.key, e.clock = g.Key, g.Clock
 	e.transports = nil
 	clear(e.partials) // the rest won't come
 	for _, out := range e.outbox {
@@ -250,10 +251,11 @@ func (e *Engine) send(typ string, data []byte) (id string, err error) {
 	clip := protocol.Clip{
 		ID:     rand.Text(),
 		Origin: e.state.DeviceID(),
-		Clock:  e.clock + 1,
-		Type:   typ,
-		Size:   int64(len(data)),
-		Sent:   time.Now().UnixMilli(),
+		// Time makes this clip beat older ones that we haven't received yet.
+		Clock: max(e.clock+1, time.Now().UnixMilli()),
+		Type:  typ,
+		Size:  int64(len(data)),
+		Sent:  time.Now().UnixMilli(),
 	}
 	e.advance(clip.Clock)
 	if typ != protocol.File {
@@ -560,12 +562,11 @@ func (e *Engine) RemoveDevice(id string, deliver func([]*protocol.Message) error
 
 func (e *Engine) changeKey(g config.Group) error {
 	g.Clock = max(g.Clock, e.clock)
-	e.advance(g.Clock)
 	if err := e.state.JoinGroup(g); err != nil {
 		return err
 	}
 	e.log.Info("group key changed")
-	e.keyChanged()
+	e.groupChanged()
 	return nil
 }
 

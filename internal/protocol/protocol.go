@@ -31,7 +31,7 @@ const (
 type Clip struct {
 	ID      string `json:"id"`
 	Origin  string `json:"origin"` // ID of the device that copied it
-	Clock   int64  `json:"clock"`  // Lamport time
+	Clock   int64  `json:"clock"`  // hybrid logical clock time
 	Type    string `json:"type"`
 	Size    int64  `json:"size"`    // plaintext size
 	Sent    int64  `json:"sent"`    // when it was copied, unix ms
@@ -64,9 +64,9 @@ type Need struct {
 // sequence number Since, or everything if Gen isn't the room's current
 // generation (the relay restarted and lost its storage).
 //
-// The cursor is a relay sequence number and not a Lamport time because a
-// device that copied things while offline has advanced its clock past clips it
-// never received.
+// The cursor is a relay sequence number and not a clip time because a device
+// that copied things while offline has advanced its clock past clips it never
+// received.
 type Hello struct {
 	Room  string `json:"room"`
 	Gen   string `json:"gen,omitempty"`
@@ -76,7 +76,7 @@ type Hello struct {
 // RosterAck is the Ack for a device list.
 const RosterAck = "roster"
 
-// Message is the only frame type. Exactly one of the fields before Seq is set.
+// Message is the only frame type. At most one of the fields before Seq is set.
 type Message struct {
 	Hello *Hello `json:"hello,omitempty"` // client → relay, first message
 	Ready bool   `json:"ready,omitempty"` // relay → client: replay finished
@@ -90,7 +90,8 @@ type Message struct {
 	Join    []byte `json:"join,omitempty"`    // pairing: new device, encrypted with the invite code
 	Welcome []byte `json:"welcome,omitempty"` // pairing: the group, sealed to the new device
 
-	// Seq and Gen are the relay's replay cursor, set on messages it stores.
+	// Seq and Gen are the relay's replay cursor, set on messages it stores, on
+	// Ready and on its answers.
 	Seq uint64 `json:"seq,omitempty"`
 	Gen string `json:"gen,omitempty"`
 }

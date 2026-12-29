@@ -9,7 +9,7 @@ export const MAX_CLIP_SIZE = 25 * 1024 * 1024;
 export interface Header {
   id: string;
   origin: string; // ID of the device that copied it
-  clock: number; // Lamport time
+  clock: number; // hybrid logical clock time
   type: "text" | "image" | "file";
   size: number;
   sent: number; // unix ms
@@ -45,7 +45,7 @@ export interface Device {
 
 export interface Group {
   key: Bytes;
-  clock: number; // highest Lamport time seen
+  clock: number; // latest clip time seen
   devices: Device[];
 }
 

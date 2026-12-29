@@ -4,6 +4,7 @@
 package config
 
 import (
+	"bytes"
 	"crypto/ecdh"
 	"crypto/rand"
 	"encoding/json"
@@ -33,7 +34,7 @@ type Device struct {
 // rekeying send, sealed to one device.
 type Group struct {
 	Key     crypto.GroupKey `json:"key"`
-	Clock   int64           `json:"clock"` // highest Lamport time seen
+	Clock   int64           `json:"clock"` // latest clip time seen
 	Devices []Device        `json:"devices"`
 }
 
@@ -70,7 +71,7 @@ type file struct {
 	DeviceID string   `json:"device_id"`
 	Settings Settings `json:"settings"`
 	Devices  []Device `json:"devices"`
-	Clock    int64    `json:"clock"` // highest Lamport time seen
+	Clock    int64    `json:"clock"` // latest clip time seen
 	// The last relay message processed; see protocol.Hello.
 	RelayGen string `json:"relay_gen"`
 	RelaySeq uint64 `json:"relay_seq"`
@@ -173,10 +174,9 @@ func (s *State) Set(key, value string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	next := s.file.Settings
-	quoted, _ := json.Marshal(value)
 	// Try the value as JSON for numbers and booleans, then as a string.
-	if next.decode(key, value) != nil {
-		if err := next.decode(key, string(quoted)); err != nil {
+	if next.decode(key, json.RawMessage(value)) != nil {
+		if err := next.decode(key, value); err != nil {
 			return err
 		}
 	}
@@ -193,15 +193,14 @@ func (s *State) Set(key, value string) error {
 	return s.save()
 }
 
-func (s *Settings) decode(key, value string) error {
-	next := *s
-	dec := json.NewDecoder(strings.NewReader(fmt.Sprintf("{%q: %s}", key, value)))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&next); err != nil {
+func (s *Settings) decode(key string, value any) error {
+	b, err := json.Marshal(map[string]any{key: value})
+	if err != nil {
 		return err
 	}
-	*s = next
-	return nil
+	dec := json.NewDecoder(bytes.NewReader(b))
+	dec.DisallowUnknownFields()
+	return dec.Decode(s)
 }
 
 // Group returns the current group.
@@ -282,7 +281,7 @@ func (s *State) join(g Group) error {
 	return s.save()
 }
 
-// SetClock records a Lamport time.
+// SetClock records the latest clip time seen.
 func (s *State) SetClock(clock int64) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()

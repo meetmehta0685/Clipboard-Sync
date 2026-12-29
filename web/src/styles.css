@@ -240,13 +240,6 @@ code {
   margin-bottom: 6px;
 }
 
-.leaf-no {
-  color: var(--red);
-  font-weight: 650;
-  font-variant-numeric: tabular-nums;
-  letter-spacing: 0.04em;
-}
-
 .leaf-age {
   margin-left: auto;
   font-variant-numeric: tabular-nums;

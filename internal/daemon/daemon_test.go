@@ -101,7 +101,7 @@ func (d testDaemon) invite(other testDaemon) {
 }
 
 func TestEndToEnd(t *testing.T) {
-	srv := httptest.NewServer(hub.New(hub.Limits{RoomMessages: 50, RoomBytes: 1 << 26, TotalBytes: 1 << 26}, slog.New(slog.DiscardHandler)))
+	srv := httptest.NewServer(hub.New())
 	t.Cleanup(srv.Close)
 	a, b, c := start(t, "a", srv.URL), start(t, "b", srv.URL), start(t, "c", srv.URL)
 	a.invite(b)

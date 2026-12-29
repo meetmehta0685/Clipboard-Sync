@@ -28,7 +28,10 @@ import (
 // DefaultDir is the usual profile directory.
 func DefaultDir() (string, error) {
 	dir, err := os.UserConfigDir()
-	return filepath.Join(dir, "clipsync"), err
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, "clipsync"), nil
 }
 
 // socketPath is where the daemon for the profile in dir listens. The system

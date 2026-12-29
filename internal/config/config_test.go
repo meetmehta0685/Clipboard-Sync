@@ -65,7 +65,7 @@ func TestSet(t *testing.T) {
 	if got.Name != "123" || got.LAN || got.LANPort != 4000 || got.HistoryDays != 0 || got.Relay != "https://relay.example" || got.DownloadDir != "/x y" {
 		t.Errorf("got %+v", got)
 	}
-	for _, bad := range [][2]string{{"nope", "1"}, {"lan", "maybe"}, {"lan_port", "70000"}, {"history_limit", "-1"}, {"relay", "ws://x"}, {"relay", "x"}} {
+	for _, bad := range [][2]string{{"nope", "1"}, {"lan", "maybe"}, {"lan_port", "70000"}, {"history_limit", "-1"}, {"relay", "ws://x"}, {"relay", "x"}, {"lan_port", `4000, "name": "x"`}} {
 		if s.Set(bad[0], bad[1]) == nil {
 			t.Errorf("accepted %s=%s", bad[0], bad[1])
 		}

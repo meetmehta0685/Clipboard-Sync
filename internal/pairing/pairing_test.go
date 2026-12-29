@@ -2,7 +2,7 @@ package pairing
 
 import (
 	"context"
-	"log/slog"
+	"errors"
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
@@ -12,6 +12,7 @@ import (
 	"github.com/meetmehta0685/Clipboard-Sync/internal/config"
 	"github.com/meetmehta0685/Clipboard-Sync/internal/hub"
 	"github.com/meetmehta0685/Clipboard-Sync/internal/keystore"
+	"github.com/meetmehta0685/Clipboard-Sync/internal/protocol"
 )
 
 func newState(t *testing.T, name, relay string) *config.State {
@@ -30,7 +31,7 @@ func newState(t *testing.T, name, relay string) *config.State {
 }
 
 func startRelay(t *testing.T) string {
-	srv := httptest.NewServer(hub.New(hub.Limits{RoomMessages: 50, RoomBytes: 1 << 20, TotalBytes: 1 << 20}, slog.New(slog.DiscardHandler)))
+	srv := httptest.NewServer(hub.New())
 	t.Cleanup(srv.Close)
 	return srv.URL
 }
@@ -51,7 +52,6 @@ func TestPairing(t *testing.T) {
 	}()
 	link := <-links
 
-	// Someone who found the room but doesn't know the code gets nothing.
 	inv, err := parseLink(link)
 	if err != nil {
 		t.Fatal(err)
@@ -59,11 +59,23 @@ func TestPairing(t *testing.T) {
 	if _, _, err := Join(ctx, laptop, link); err == nil {
 		t.Fatal("a device paired with itself")
 	}
+	// Someone who found the room but doesn't know the code gets nothing.
+	conn, err := inv.dial(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := errors.Join(conn.Send(ctx, &protocol.Message{Join: []byte("junk")}), conn.Close()); err != nil {
+		t.Fatal(err)
+	}
 	impostor := inv
 	impostor.key = newState(t, "impostor", "").Identity.PublicKey().Bytes()
-	short, stop := context.WithTimeout(ctx, 200*time.Millisecond)
-	defer stop()
-	if _, _, err := Join(short, newState(t, "victim", ""), impostor.link()); err == nil {
+	answered, stop := context.WithCancel(ctx)
+	go func() {
+		<-done
+		time.Sleep(100 * time.Millisecond) // for the answer to arrive
+		stop()
+	}()
+	if _, _, err := Join(answered, newState(t, "victim", ""), impostor.link()); err == nil {
 		t.Fatal("took a group from someone other than the inviter")
 	}
 	<-done

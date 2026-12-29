@@ -62,11 +62,11 @@ Copying these doesn't send them: anything a password manager marks as concealed,
 
 ## How it works
 
-Every message goes out on every path, LAN and relay, and receivers drop duplicates. There is no path to choose and nothing to fail over.
+Every clip is announced on every path, LAN and relay, and receivers drop duplicates. There is no path to choose and nothing to fail over.
 
-- **Ordering.** Clips carry a Lamport clock. The highest (clock, device ID) wins on every device, so clipboards converge however messages are delayed or reordered.
+- **Ordering.** Clips carry a hybrid logical clock: the time, but always later than any clip the device has seen. The latest wins on every device, so clipboards converge however messages are delayed or reordered, even if a device's time is wrong.
 - **Large clips** are cut into 256 KiB chunks, and text overtakes them. A sender announces a clip with its first chunk, and receivers ask for the others.
-- **Offline devices.** The relay keeps each group's latest messages in memory and numbers them. A device resumes after the last number it saw. A sender repeats a clip until the relay has all of it.
+- **Offline devices.** The relay keeps each group's latest messages in memory and numbers them. A device resumes after the last number it saw. A computer repeats the last 16 clips it sent until the relay has them, unless its daemon restarts first.
 - **Echoes.** The daemon remembers what it wrote to the clipboard and doesn't take it for a copy.
 
 ### Security
