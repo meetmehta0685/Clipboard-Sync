@@ -33,7 +33,7 @@ type Device struct {
 // rekeying send, sealed to one device.
 type Group struct {
 	Key     crypto.GroupKey `json:"key"`
-	Epoch   int             `json:"epoch"` // grows with every key rotation
+	Clock   int64           `json:"clock"` // highest Lamport time seen
 	Devices []Device        `json:"devices"`
 }
 
@@ -69,7 +69,6 @@ func defaults() Settings {
 type file struct {
 	DeviceID string   `json:"device_id"`
 	Settings Settings `json:"settings"`
-	Epoch    int      `json:"epoch"`
 	Devices  []Device `json:"devices"`
 	Clock    int64    `json:"clock"` // highest Lamport time seen
 	// The last relay message processed; see protocol.Hello.
@@ -209,7 +208,7 @@ func (s *Settings) decode(key, value string) error {
 func (s *State) Group() Group {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return Group{Key: s.key, Epoch: s.file.Epoch, Devices: slices.Clone(s.file.Devices)}
+	return Group{Key: s.key, Clock: s.file.Clock, Devices: slices.Clone(s.file.Devices)}
 }
 
 // Device looks up a member of the group.
@@ -267,7 +266,7 @@ func (s *State) JoinGroup(g Group) error {
 func (s *State) LeaveGroup() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.join(Group{Key: crypto.NewGroupKey(), Epoch: 1, Devices: []Device{s.self()}})
+	return s.join(Group{Key: crypto.NewGroupKey(), Clock: s.file.Clock, Devices: []Device{s.self()}})
 }
 
 func (s *State) join(g Group) error {
@@ -278,16 +277,9 @@ func (s *State) join(g Group) error {
 		return err
 	}
 	s.key = g.Key
-	s.file.Epoch = g.Epoch
+	s.file.Clock = g.Clock
 	s.file.Devices = slices.Clone(g.Devices)
 	return s.save()
-}
-
-// Clock returns the highest Lamport time recorded.
-func (s *State) Clock() int64 {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.file.Clock
 }
 
 // SetClock records a Lamport time.

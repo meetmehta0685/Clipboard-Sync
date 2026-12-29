@@ -1,13 +1,16 @@
 import assert from "node:assert/strict";
 import { beforeEach, mock, test } from "node:test";
 
-import { GroupKeys } from "../src/crypto.ts";
-import { chunkCount, CHUNK_SIZE, decode, encode, fromText, type Bytes, type Header, type Message } from "../src/protocol.ts";
-import { load, update } from "../src/state.ts";
+import { derive, GroupKeys, open, roomName } from "../src/crypto.ts";
+import { chunkCount, CHUNK_SIZE, decode, encode, fromText, toText, type Bytes, type Device, type Header, type Message } from "../src/protocol.ts";
+import { join, parseInvite } from "../src/pair.ts";
+import { forget, load, update } from "../src/state.ts";
 import { Sync } from "../src/sync.ts";
 import { vectors as v } from "./vectors.ts";
 
 // Just enough of a browser.
+let reloads = 0;
+let storageEvent = (_: { key: string }) => {}; // tells the newest Sync what another tab did
 const storage = new Map<string, string>();
 class FakeSocket {
   static last: FakeSocket;
@@ -30,9 +33,11 @@ Object.assign(globalThis, {
   localStorage: {
     getItem: (k: string) => storage.get(k) ?? null,
     setItem: (k: string, s: string) => storage.set(k, s),
+    removeItem: (k: string) => storage.delete(k),
   },
   document: { baseURI: "http://relay/app/", addEventListener() {} },
-  addEventListener() {},
+  addEventListener: (_: string, f: typeof storageEvent) => (storageEvent = f),
+  location: { reload: () => reloads++ },
   WebSocket: FakeSocket,
 });
 
@@ -45,7 +50,7 @@ const relay = {
 
 /** Seals a clip the way another device would. */
 function sealed(id: string, clock: number, data: Bytes, type: Header["type"] = "text"): Message[] {
-  const h: Header = { id, origin: "pc", clock, type, size: data.length, sent: 1 };
+  const h: Header = { id, origin: "pc", clock, type, size: data.length, sent: clock };
   return Array.from({ length: chunkCount(h) }, (_, index) => {
     const payload = keys.sealChunk(h, index, data.subarray(index * CHUNK_SIZE, (index + 1) * CHUNK_SIZE));
     return index === 0 ? { clip: { ...h, payload } } : { chunk: { id, index, payload } };
@@ -59,7 +64,7 @@ beforeEach(() => {
   storage.clear();
   update((s) => {
     s.priv = v.recipient;
-    s.group = { key: v.group_key, epoch: 1, devices: [{ id: "pc", name: "PC", pub: v.sender, added: "2026-01-01T00:00:00Z" }] };
+    s.group = { key: v.group_key, clock: 0, devices: [{ id: "pc", name: "PC", pub: v.sender, added: "2026-01-01T00:00:00Z" }] };
   });
   sync = new Sync();
   sync.connect();
@@ -95,13 +100,15 @@ test("ignores forged clips", () => {
 test("asks for missing chunks and puts them in order", () => {
   const data = new Uint8Array(2 * CHUNK_SIZE + 5).map((_, i) => i % 251);
   const [first, second, third] = sealed("big", 1, data, "image");
-  relay.send(first);
-  relay.send(third);
   relay.received();
+  relay.send({ ...first, gen: "g", seq: 7 });
+  assert.deepEqual(relay.received(), [{ need: { id: "big", indexes: [1, 2] } }]);
+  relay.send(third);
   mock.timers.tick(5_000);
   assert.deepEqual(relay.received().at(-1), { need: { id: "big", indexes: [1] } });
   relay.send(second);
   assert.deepEqual(sync.clips[0].data, data);
+  assert.equal(load().seq, 7); // and not while the clip was incomplete
   mock.timers.tick(5_000);
   assert.deepEqual(relay.received(), []);
 });
@@ -112,20 +119,35 @@ test("splits files into name and contents", () => {
   assert.deepEqual(sync.clips[0].data, fromText("body"));
 });
 
+test("asks again after a long time offline", () => {
+  relay.send(sealed("big", 1, new Uint8Array(CHUNK_SIZE + 1), "image")[0]);
+  FakeSocket.last.close();
+  mock.timers.tick(3_600_000);
+  sync.connect();
+  welcome();
+  relay.received();
+  mock.timers.tick(5_000);
+  assert.deepEqual(relay.received().at(-1), { need: { id: "big", indexes: [1] } });
+});
+
 test("sends clips again until the relay has them", async () => {
-  const data = new Uint8Array(CHUNK_SIZE + 1);
   FakeSocket.last.close();
   let done = "";
-  sync.publish("image", { data }).then((id) => (done = id));
+  sync.publish("image", { data: new Uint8Array(CHUNK_SIZE + 1) }).then((id) => (done = id));
+  mock.timers.tick(1);
   sync.publish("text", { text: "hi" });
   for (let i = 0; i < 2; i++) {
     sync.connect();
     welcome();
-    const [, image, text, chunk] = relay.received().sort((a, b) => Number(!!a.chunk) - Number(!!b.chunk));
+    const [, image, text, ...rest] = relay.received();
     const { payload, ...header } = image.clip!;
     assert.equal(keys.openChunk(header, 0, payload).length, CHUNK_SIZE);
-    assert.equal(keys.openChunk(header, 1, chunk.chunk!.payload).length, 1);
     assert.equal(text.clip!.clock, 2);
+    assert.equal(rest.length, 0);
+    relay.send({ need: { id: header.id, indexes: [0, 1, 2] } });
+    const chunks = relay.received();
+    assert.equal(chunks.length, 1);
+    assert.equal(keys.openChunk(header, 1, chunks[0].chunk!.payload).length, 1);
   }
   const [text, image] = sync.clips;
   relay.send({ ack: image.id });
@@ -140,29 +162,57 @@ test("sends clips again until the relay has them", async () => {
 });
 
 test("uploads at the pace of the connection", () => {
-  FakeSocket.last.bufferedAmount = 10 * CHUNK_SIZE;
   sync.publish("image", { data: new Uint8Array(3 * CHUNK_SIZE) });
+  const need = { need: { id: sync.clips[0].id, indexes: [1, 2] } };
+  relay.received();
+  FakeSocket.last.bufferedAmount = 10 * CHUNK_SIZE;
+  relay.send(need);
+  relay.send(need);
   sync.publish("text", { text: "quick" });
-  relay.send({ need: { id: sync.clips[1].id, indexes: [0, 1, 2, 3] } }); // these are on their way already
-  assert.deepEqual(relay.received().map((m) => m.clip?.type), [undefined, "image", "text"]);
+  assert.deepEqual(relay.received().map((m) => m.clip?.type), ["text"]);
   FakeSocket.last.bufferedAmount = 0;
   mock.timers.tick(50);
   assert.deepEqual(relay.received().map((m) => m.chunk?.index), [1, 2]);
 });
 
-test("moves to a new group key, but never back", () => {
+test("moves to a new group key", () => {
   sync.publish("text", { text: "unsent" });
+  sync.publish("image", { data: new Uint8Array(3) });
+  relay.send({ ack: sync.clips.find((c) => c.data)!.id });
   const old = FakeSocket.last;
-  relay.send({ rekey: v.rekey.rekey });
+  relay.send(v.rekey);
   assert.notEqual(FakeSocket.last, old);
-  assert.equal(load().group!.epoch, 2);
+  assert.equal(load().clock, 100);
   welcome();
-  const [hello, clip] = relay.received();
+  const [hello, ...clips] = relay.received();
   assert.notEqual(hello.hello!.room, v.room);
-  assert.equal(clip.clip!.clock, 1); // sealed with the new key
-  const { key } = load().group!;
-  relay.send({ rekey: v.rekey.rekey });
-  assert.deepEqual(load().group!.key, key);
+  assert.deepEqual(clips.map((m) => m.clip!.type).sort(), ["image", "text"]); // sealed with the new key
+  relay.send(v.rekey); // means nothing in the new group
+  assert.equal(load().group!.devices.length, 0);
+  assert.equal(relay.received().length, 0);
+});
+
+test("joins a group", async () => {
+  update((s) => (s.clock = 500));
+  const base64 = (b: Uint8Array) => Buffer.from(b).toString("base64url");
+  const invite = parseInvite(`http://relay/#name=My+PC&key=${base64(v.sender)}&code=${base64(v.code)}`);
+  assert.equal(invite.name, "My PC");
+  const joined = join(invite);
+  FakeSocket.last.onopen!();
+  const [hello, { join: box }] = relay.received();
+  assert.equal(hello.hello!.room, roomName(v.code, "clipsync pairing room"));
+  const me = decode<Device>(toText(open(derive(v.code, "clipsync join"), box!)));
+  assert.equal(me.id, load().id);
+  relay.send({ welcome: v.rekey.rekey }); // not an answer to this invite
+  relay.send(v.welcome);
+  await joined;
+  assert.equal(load().clock, 100);
+  await assert.rejects(() => {
+    const again = join(invite);
+    FakeSocket.last.close();
+    return again;
+  });
+  assert.throws(() => parseInvite("http://relay/#name=x&key=AAAA"));
 });
 
 test("keeps only small texts in storage", () => {
@@ -180,4 +230,41 @@ test("forgets the oldest clips and images", () => {
   assert.equal(sync.clips.length, 100);
   assert.equal(sync.clips.filter((c) => c.data).length, 20);
   assert.equal(sync.clips.at(-1)!.id, "c2");
+});
+
+test("follows what another tab does", () => {
+  relay.send(sealed("a", 1, fromText("one"))[0]);
+  relay.send(sealed("i", 2, new Uint8Array(3), "image")[0]);
+  const here = sync;
+  const notifyHere = storageEvent;
+  const there = new Sync();
+  there.publish("text", { text: "from the other tab" });
+  notifyHere({ key: "clipsync:v2:clips" });
+  assert.deepEqual(here.clips.map((c) => [c.text, !!c.pending, !!c.data]), [
+    ["from the other tab", true, false],
+    [undefined, false, true],
+    ["one", false, false],
+  ]);
+
+  there.clear();
+  relay.send(sealed("b", 4, fromText("later"))[0]); // before the event gets here
+  assert.deepEqual(here.clips.map((c) => c.text), ["later"]);
+
+  const old = FakeSocket.last;
+  notifyHere({ key: "clipsync:v2" });
+  assert.equal(FakeSocket.last, old);
+  update((s) => (s.group!.key = v.recipient));
+  notifyHere({ key: "clipsync:v2" });
+  assert.notEqual(FakeSocket.last, old);
+
+  forget();
+  notifyHere({ key: "clipsync:v2" });
+  assert.equal(reloads, 1);
+});
+
+test("frees every image it no longer shows", (t) => {
+  const made = t.mock.method(URL, "createObjectURL");
+  const freed = t.mock.method(URL, "revokeObjectURL");
+  for (let i = 25; i > 0; i--) relay.send(sealed(`c${i}`, i, new Uint8Array(1), "image")[0]);
+  assert.equal(made.mock.callCount() - freed.mock.callCount(), 20);
 });

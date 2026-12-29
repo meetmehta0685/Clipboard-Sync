@@ -60,6 +60,13 @@ func (q *Queue) Push(m *protocol.Message) {
 	}
 }
 
+// Len returns the number of waiting messages.
+func (q *Queue) Len() int {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return len(q.urgent) + len(q.chunks)
+}
+
 // Next waits for the next message. It returns nil once ctx ends.
 func (q *Queue) Next(ctx context.Context) *protocol.Message {
 	for {

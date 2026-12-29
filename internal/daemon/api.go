@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/meetmehta0685/Clipboard-Sync/internal/config"
@@ -20,7 +21,6 @@ type Status struct {
 	Device  string `json:"device"` // this device's ID
 	Name    string `json:"name"`
 	Relay   string `json:"relay"`
-	Epoch   int    `json:"epoch"`
 	Devices int    `json:"devices"`
 }
 
@@ -57,7 +57,7 @@ func (d *daemon) handler() http.Handler {
 
 	handle("GET /status", func(*http.Request) (any, error) {
 		s, g := d.state.Settings(), d.state.Group()
-		return Status{Status: d.engine.Status(), Device: d.state.DeviceID(), Name: s.Name, Relay: s.Relay, Epoch: g.Epoch, Devices: len(g.Devices)}, nil
+		return Status{Status: d.engine.Status(), Device: d.state.DeviceID(), Name: s.Name, Relay: s.Relay, Devices: len(g.Devices)}, nil
 	})
 	handle("POST /pause", func(*http.Request) (any, error) {
 		d.engine.Pause(true)
@@ -99,18 +99,16 @@ func (d *daemon) handler() http.Handler {
 		return nil, d.removeDevice(r.Context(), r.PathValue("id"))
 	})
 	handle("POST /leave", func(*http.Request) (any, error) {
-		defer d.engine.SwitchGroup()
-		return nil, d.state.LeaveGroup()
+		return nil, d.engine.SwitchGroup(d.state.LeaveGroup)
 	})
 	handle("POST /join", func(r *http.Request) (any, error) {
 		ctx, cancel := context.WithTimeout(r.Context(), time.Minute)
 		defer cancel()
-		inviter, err := pairing.Join(ctx, d.state, r.FormValue("link"))
+		group, inviter, err := pairing.Join(ctx, d.state, r.FormValue("link"))
 		if err != nil {
 			return nil, err
 		}
-		d.engine.SwitchGroup()
-		return inviter, nil
+		return inviter, d.engine.SwitchGroup(func() error { return d.state.JoinGroup(group) })
 	})
 	mux.HandleFunc("POST /invite", func(w http.ResponseWriter, r *http.Request) {
 		ctx, cancel := context.WithTimeout(r.Context(), 10*time.Minute)
@@ -126,7 +124,7 @@ func (d *daemon) handler() http.Handler {
 
 	handle("GET /config", func(*http.Request) (any, error) { return d.state.Settings(), nil })
 	handle("PUT /config/{key}", func(r *http.Request) (any, error) {
-		key := r.PathValue("key")
+		key := strings.ToLower(r.PathValue("key"))
 		if err := d.state.Set(key, r.FormValue("value")); err != nil {
 			return nil, err
 		}

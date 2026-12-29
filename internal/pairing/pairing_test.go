@@ -56,14 +56,14 @@ func TestPairing(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := Join(ctx, laptop, link); err == nil {
+	if _, _, err := Join(ctx, laptop, link); err == nil {
 		t.Fatal("a device paired with itself")
 	}
 	impostor := inv
 	impostor.key = newState(t, "impostor", "").Identity.PublicKey().Bytes()
 	short, stop := context.WithTimeout(ctx, 200*time.Millisecond)
 	defer stop()
-	if _, err := Join(short, newState(t, "victim", ""), impostor.link()); err == nil {
+	if _, _, err := Join(short, newState(t, "victim", ""), impostor.link()); err == nil {
 		t.Fatal("took a group from someone other than the inviter")
 	}
 	<-done
@@ -77,7 +77,7 @@ func TestPairing(t *testing.T) {
 		defer close(done)
 		added, inviteErr = Invite(ctx, laptop, func(link string) { links <- link })
 	}()
-	inviter, err := Join(ctx, desktop, " "+<-links+"\n")
+	b, inviter, err := Join(ctx, desktop, " "+<-links+"\n")
 	if err != nil || inviter != "Meet's laptop & co" {
 		t.Fatalf("joined %q, %v", inviter, err)
 	}
@@ -85,8 +85,11 @@ func TestPairing(t *testing.T) {
 	if inviteErr != nil || added.Name != "desktop" {
 		t.Fatalf("added %q, %v", added.Name, inviteErr)
 	}
-	a, b := laptop.Group(), desktop.Group()
-	if a.Key.Room() != b.Key.Room() || a.Epoch != b.Epoch || desktop.Settings().Relay != laptop.Settings().Relay {
+	if err := desktop.JoinGroup(b); err != nil {
+		t.Fatal(err)
+	}
+	a := laptop.Group()
+	if a.Key.Room() != b.Key.Room() || desktop.Settings().Relay != laptop.Settings().Relay {
 		t.Fatal("they aren't in the same group")
 	}
 	for _, s := range []*config.State{laptop, desktop} {

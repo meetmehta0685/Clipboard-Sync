@@ -72,12 +72,10 @@ relay_answers() { curl -fsS "http://localhost:$1/healthz"; }
 up() {
 	mkdir -p "$RUN"
 	make --no-print-directory build
-	if [[ ! -d web/dist ]]; then
-		if command -v pnpm >/dev/null; then
-			make --no-print-directory web
-		else
-			echo "note: without pnpm the phone app can't be built; computers sync without it"
-		fi
+	if command -v pnpm >/dev/null; then
+		make --no-print-directory web
+	else
+		echo "note: without pnpm the phone app can't be built; computers sync without it"
 	fi
 	start relay "$BIN/relay" -addr ":$PORT"
 	wait_for "the relay (see make logs s=relay)" relay_answers "$PORT"

@@ -173,7 +173,7 @@ func (c cli) status(ctx context.Context) error {
 		state = "paused"
 	}
 	fmt.Printf("%s is %s\n", s.Name, state)
-	fmt.Printf("  group:  %d devices, key %d\n", s.Devices, s.Epoch)
+	fmt.Printf("  group:  %d devices\n", s.Devices)
 	for _, name := range slices.Sorted(maps.Keys(s.Transports)) {
 		connection := "not connected"
 		if s.Transports[name] {

@@ -26,8 +26,8 @@ const (
 	File  = "file"
 )
 
-// Clip is a clip's header and its first chunk. The header is all the relay
-// can see.
+// Clip is a clip's header and its first chunk. Whoever receives it asks for the
+// other chunks with Need. The header is all the relay can see.
 type Clip struct {
 	ID      string `json:"id"`
 	Origin  string `json:"origin"` // ID of the device that copied it
@@ -54,7 +54,7 @@ type Chunk struct {
 	Payload []byte `json:"payload"`
 }
 
-// Need asks whoever holds a clip to resend some of its chunks.
+// Need asks for chunks of a clip.
 type Need struct {
 	ID      string `json:"id"`
 	Indexes []int  `json:"indexes"`
@@ -73,12 +73,15 @@ type Hello struct {
 	Since uint64 `json:"since,omitempty"`
 }
 
+// RosterAck is the Ack for a device list.
+const RosterAck = "roster"
+
 // Message is the only frame type. Exactly one of the fields before Seq is set.
 type Message struct {
 	Hello *Hello `json:"hello,omitempty"` // client → relay, first message
 	Ready bool   `json:"ready,omitempty"` // relay → client: replay finished
 	Clip  *Clip  `json:"clip,omitempty"`
-	Ack   string `json:"ack,omitempty"` // relay → sender: has all of the clip with this ID
+	Ack   string `json:"ack,omitempty"` // relay → sender: has all of the clip with this ID, or RosterAck
 	Chunk *Chunk `json:"chunk,omitempty"`
 	Need  *Need  `json:"need,omitempty"`
 

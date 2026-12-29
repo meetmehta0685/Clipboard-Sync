@@ -45,7 +45,7 @@ export interface Device {
 
 export interface Group {
   key: Bytes;
-  epoch: number;
+  clock: number; // highest Lamport time seen
   devices: Device[];
 }
 

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -137,7 +138,7 @@ type device struct {
 // newGroup creates paired devices that aren't running yet.
 func newGroup(t *testing.T, names []string, nets ...*network) (devices []device) {
 	t.Helper()
-	group := config.Group{Key: crypto.NewGroupKey(), Epoch: 1}
+	group := config.Group{Key: crypto.NewGroupKey()}
 	for _, name := range names {
 		dir := t.TempDir()
 		state, err := config.Load(dir, keystore.File(filepath.Join(dir, "secrets.json")))
@@ -152,10 +153,9 @@ func newGroup(t *testing.T, names []string, nets ...*network) (devices []device)
 		devices = append(devices, newDevice(t, state, nets...))
 	}
 	for _, d := range devices {
-		if err := d.state.JoinGroup(group); err != nil {
+		if err := d.SwitchGroup(func() error { return d.state.JoinGroup(group) }); err != nil {
 			t.Fatal(err)
 		}
-		d.key = group.Key
 	}
 	return devices
 }
@@ -226,10 +226,20 @@ func everyoneHas(devices []device, want string) func() bool {
 	}
 }
 
+// sealAll encrypts all of a clip.
+func (d device) sealAll(clip protocol.Clip, data []byte) []*protocol.Message {
+	out := &outgoing{clip: clip, data: data}
+	msgs := []*protocol.Message{d.sealHeader(out)}
+	for i := 1; i < clip.Chunks(); i++ {
+		msgs = append(msgs, &protocol.Message{Chunk: &protocol.Chunk{ID: clip.ID, Index: i, Payload: d.sealChunk(out, i)}})
+	}
+	return msgs
+}
+
 // receive hands a device the messages another one would send for a clip.
 func (d device) receive(from device, typ string, clock int64, data []byte) {
 	clip := protocol.Clip{ID: rand.Text(), Origin: from.state.DeviceID(), Clock: clock, Type: typ, Size: int64(len(data)), Sent: 1}
-	d.receiveAll(from.seal(&outgoing{clip: clip, data: data}))
+	d.receiveAll(from.sealAll(clip, data))
 }
 
 func (d device) receiveAll(msgs []*protocol.Message) {
@@ -277,9 +287,7 @@ func TestConcurrentCopiesConverge(t *testing.T) {
 			eventually(t, "everyone to have everything", func() bool {
 				return !slices.ContainsFunc(devices, func(d device) bool { return len(d.clips(t)) != 3 })
 			})
-			// The history is in clip order.
-			winner := string(devices[0].clips(t)[0].Data)
-			eventually(t, "the clipboards to converge", everyoneHas(devices, winner))
+			eventually(t, "the clipboards to converge", func() bool { return everyoneHas(devices, devices[0].cb.text())() })
 		})
 	}
 }
@@ -307,7 +315,7 @@ func TestRemoveDevice(t *testing.T) {
 	a, b, c := devices[0], devices[1], devices[2]
 
 	offline := errors.New("offline")
-	if err := a.RemoveDevice(c.state.DeviceID(), func([]*protocol.Message) error { return offline }); !errors.Is(err, offline) || a.state.Group().Epoch != 1 {
+	if err := a.RemoveDevice(c.state.DeviceID(), func([]*protocol.Message) error { return offline }); !errors.Is(err, offline) || a.state.Group().Key.Room() != c.state.Group().Key.Room() {
 		t.Fatalf("switched keys without telling anyone: %v", err)
 	}
 	if err := a.RemoveDevice(a.state.DeviceID(), nil); err == nil {
@@ -327,10 +335,10 @@ func TestRemoveDevice(t *testing.T) {
 		return d.key.Room() == a.state.Group().Key.Room()
 	}
 	eventually(t, "a and b to change keys", func() bool { return inNewRoom(a) && inNewRoom(b) })
-	if g := b.state.Group(); g.Epoch != 2 || len(g.Devices) != 2 {
+	if g := b.state.Group(); len(g.Devices) != 2 {
 		t.Errorf("b's group: %+v", g)
 	}
-	if c.state.Group().Epoch != 1 {
+	if c.state.Group().Key.Room() == a.state.Group().Key.Room() {
 		t.Error("c got the new key")
 	}
 	eventually(t, "b to get a clip under the new key", func() bool {
@@ -345,22 +353,52 @@ func TestRemoveDevice(t *testing.T) {
 func TestRekeyIsCheckedAgainstTheGroup(t *testing.T) {
 	devices := newGroup(t, []string{"a", "b"})
 	a, b := devices[0], devices[1]
-	rekey := func(sender device, epoch int) {
-		payload := fmt.Appendf(nil, `{"key":"%s","epoch":%d,"devices":[]}`, "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", epoch)
-		box, err := crypto.SealTo(sender.state.Identity, b.state.Identity.PublicKey().Bytes(), payload, rekeyContext)
+	first := b.state.Group().Key
+	next := config.Group{Key: crypto.NewGroupKey(), Clock: 7, Devices: b.state.Group().Devices}
+	rekey := func(sender device, old crypto.GroupKey) *protocol.Message {
+		payload, _ := json.Marshal(next)
+		box, err := crypto.SealTo(sender.state.Identity, b.state.Identity.PublicKey().Bytes(), payload, rekeyContext(old))
 		if err != nil {
 			t.Fatal(err)
 		}
-		b.receiveAll([]*protocol.Message{{Rekey: box}})
+		return &protocol.Message{Rekey: box}
 	}
-	rekey(newGroup(t, []string{"stranger"})[0], 2)
-	rekey(a, 1)
-	if !bytes.Equal(b.state.Group().Key, a.state.Group().Key) {
-		t.Fatal("accepted a key from a stranger or an old epoch")
+	genuine := rekey(a, first)
+	b.receiveAll([]*protocol.Message{rekey(newGroup(t, []string{"stranger"})[0], first), rekey(a, next.Key)})
+	if !bytes.Equal(b.key, first) {
+		t.Fatal("accepted a key from a stranger or for another group")
 	}
-	rekey(a, 2)
-	if b.state.Group().Epoch != 2 {
+	b.receiveAll([]*protocol.Message{genuine})
+	if !bytes.Equal(b.key, next.Key) || b.clock != 7 {
 		t.Fatal("rejected a genuine key")
+	}
+	// The relay repeats it once b is in another group with a.
+	if err := b.SwitchGroup(b.state.LeaveGroup); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.state.AddDevices(next.Devices...); err != nil {
+		t.Fatal(err)
+	}
+	b.receiveAll([]*protocol.Message{genuine})
+	if bytes.Equal(b.key, next.Key) {
+		t.Fatal("went back to an old key")
+	}
+}
+
+func TestSwitchGroupAdoptsItsClock(t *testing.T) {
+	devices := newGroup(t, []string{"a", "b"})
+	a, b := devices[0], devices[1]
+	for range 5 { // b used to be alone
+		if _, err := b.Send(protocol.Text, []byte("solo")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := b.SwitchGroup(func() error { return b.state.JoinGroup(a.state.Group()) }); err != nil {
+		t.Fatal(err)
+	}
+	b.receive(a, protocol.Text, 1, []byte("first in the group"))
+	if b.cb.text() != "first in the group" || len(b.outbox) != 0 {
+		t.Fatalf("clipboard %q, %d clips to send", b.cb.text(), len(b.outbox))
 	}
 }
 
@@ -381,25 +419,56 @@ func TestRoster(t *testing.T) {
 	}
 }
 
-func TestResendsUntilTheRelayHasIt(t *testing.T) {
+func TestCatchesUpWithTheRelay(t *testing.T) {
 	d := newGroup(t, []string{"a"})[0]
 	var replies []*protocol.Message
-	reply := func(m *protocol.Message) { replies = append(replies, m) }
+	handle := func(m protocol.Message) []*protocol.Message {
+		replies = nil
+		d.handle(transport.Incoming{Msg: &m, Reply: func(m *protocol.Message) { replies = append(replies, m) }})
+		return replies
+	}
 	first, err := d.Send(protocol.Image, make([]byte, protocol.ChunkSize+1))
 	if err != nil {
 		t.Fatal(err)
 	}
 	second, _ := d.Send(protocol.Text, []byte("hi"))
+	d.AnnounceDevices()
 
-	d.handle(transport.Incoming{Msg: &protocol.Message{Ack: second}, Reply: reply})
-	d.handle(transport.Incoming{Msg: &protocol.Message{Ready: true}, Reply: reply})
-	if len(replies) != 2 || replies[0].Clip.ID != first || replies[1].Chunk.Index != 1 {
-		t.Fatalf("resent %d messages", len(replies))
+	handle(protocol.Message{Ack: second})
+	if got := handle(protocol.Message{Ready: true}); len(got) != 2 || got[0].Roster == nil || got[1].Clip.ID != first {
+		t.Fatalf("sent %d messages", len(got))
 	}
-	replies = nil
-	d.handle(transport.Incoming{Msg: &protocol.Message{Need: &protocol.Need{ID: first, Indexes: []int{0, 1, 2, -1}}}, Reply: reply})
-	if len(replies) != 1 || replies[0].Chunk.Index != 1 {
-		t.Fatalf("answered with %d messages", len(replies))
+	if got := handle(protocol.Message{Need: &protocol.Need{ID: first, Indexes: []int{0, 1, 2, -1}}}); len(got) != 1 || got[0].Chunk.Index != 1 {
+		t.Fatalf("answered with %d messages", len(got))
+	}
+	handle(protocol.Message{Ack: first})
+	handle(protocol.Message{Ack: protocol.RosterAck})
+	if got := handle(protocol.Message{Ready: true}); len(got) != 0 {
+		t.Fatalf("repeated %d messages", len(got))
+	}
+	// Under a new key nobody has them.
+	d.mu.Lock()
+	err = d.changeKey(config.Group{Key: crypto.NewGroupKey(), Devices: d.state.Group().Devices})
+	d.mu.Unlock()
+	if got := handle(protocol.Message{Ready: true}); err != nil || len(got) != 2 {
+		t.Fatalf("sent %d messages after the key changed, %v", len(got), err)
+	}
+}
+
+func TestRelayCursorWaitsForIncompleteClips(t *testing.T) {
+	devices := newGroup(t, []string{"a", "b"})
+	a, b := devices[0], devices[1]
+	clip := protocol.Clip{ID: "big", Origin: a.state.DeviceID(), Clock: 1, Type: protocol.Text, Size: protocol.ChunkSize + 1, Sent: 1}
+	msgs := a.sealAll(clip, bytes.Repeat([]byte("x"), protocol.ChunkSize+1))
+	msgs[0].Gen, msgs[0].Seq = "g", 3
+	var asked []int
+	b.handle(transport.Incoming{Msg: msgs[0], Reply: func(m *protocol.Message) { asked = m.Need.Indexes }})
+	if _, seq := b.state.RelayCursor(); seq != 0 || !slices.Equal(asked, []int{1}) {
+		t.Fatalf("cursor at %d, asked for %v", seq, asked)
+	}
+	b.receiveAll(msgs[1:])
+	if gen, seq := b.state.RelayCursor(); gen != "g" || seq != 3 {
+		t.Fatalf("cursor at %s %d", gen, seq)
 	}
 }
 
@@ -439,7 +508,7 @@ func TestFilesAreSavedOnceWhateverTheirAge(t *testing.T) {
 	a, b := devices[0], devices[1]
 	b.receive(a, protocol.Text, 5, []byte("newer"))
 	clip := protocol.Clip{ID: "file", Origin: a.state.DeviceID(), Clock: 3, Type: protocol.File, Size: 9, Sent: time.Now().UnixMilli()}
-	msgs := a.seal(&outgoing{clip: clip, data: []byte("n.txt\x00abc")})
+	msgs := a.sealAll(clip, []byte("n.txt\x00abc"))
 	b.receiveAll(msgs)
 	b.housekeep()
 	b.receiveAll(msgs) // the relay came back hours later
@@ -470,9 +539,18 @@ func TestIncompleteClipsAreGivenUp(t *testing.T) {
 	a, b := devices[0], devices[1]
 	b.transports = b.connect(b.key)
 	clip := protocol.Clip{ID: "big", Origin: a.state.DeviceID(), Clock: 1, Type: protocol.Text, Size: protocol.ChunkSize + 1, Sent: 1}
-	msgs := a.seal(&outgoing{clip: clip, data: bytes.Repeat([]byte("x"), protocol.ChunkSize+1)})
+	msgs := a.sealAll(clip, bytes.Repeat([]byte("x"), protocol.ChunkSize+1))
 	b.receiveAll(msgs[:1])
-	b.partials["big"].arrived = time.Now().Add(-giveUpAfter - time.Second)
+	longAgo := time.Now().Add(-giveUpAfter - time.Second)
+	b.partials["big"].arrived = longAgo
+	online := b.transports
+	b.transports = nil
+	b.requestMissing()
+	if !b.partials["big"].arrived.After(longAgo) {
+		t.Fatal("counted the time offline")
+	}
+	b.transports = online
+	b.partials["big"].arrived = longAgo
 	b.requestMissing()
 	if len(b.partials) != 0 {
 		t.Fatal("still waiting")
@@ -498,7 +576,7 @@ func TestPauseAndFilter(t *testing.T) {
 	if len(d.clips(t)) != 0 {
 		t.Error("sent something it shouldn't have")
 	}
-	d.cb.copyText("public")
+	d.cb.copyText("private") // on second thought
 	d.sendCopied()
 	if len(d.clips(t)) != 1 {
 		t.Error("didn't resume")

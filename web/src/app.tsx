@@ -1,5 +1,5 @@
 import { Settings as SettingsIcon, X } from "lucide-react";
-import { useState, useSyncExternalStore } from "react";
+import { useEffect, useState, useSyncExternalStore } from "react";
 
 import { Book } from "./book.tsx";
 import { join, parseInvite } from "./pair.ts";
@@ -10,6 +10,11 @@ export function App({ sync }: { sync: Sync }) {
   useSyncExternalStore(sync.subscribe, sync.version);
   const [link, setLink] = useState(location.hash);
   const [settings, setSettings] = useState(false);
+  useEffect(() => {
+    const read = () => setLink(location.hash);
+    addEventListener("hashchange", read);
+    return () => removeEventListener("hashchange", read);
+  }, []);
   const { id, group } = load();
 
   if (link || !group) {

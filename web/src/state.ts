@@ -43,6 +43,11 @@ function deviceName(): string {
   return /iPhone|iPad|Android/.exec(navigator.userAgent)?.[0] ?? "Browser";
 }
 
+/** Replaces this phone's group. */
+export function setGroup(group: Group, clock = group.clock) {
+  update((s) => Object.assign(s, { group, clock }));
+}
+
 export function addDevices(group: Group, devices: Device[]) {
   for (const d of devices) {
     const i = group.devices.findIndex((x) => x.id === d.id);
@@ -60,17 +65,19 @@ export function loadClips(): Clip[] {
 }
 
 export function saveClips(clips: Clip[]) {
-  const stored = clips.map(({ data, url, text, pending, ...c }) => {
-    const keep = text !== undefined && text.length <= MAX_STORED_TEXT;
-    // What isn't kept can't be sent later either.
-    return { ...c, ...(keep && { text }), ...(keep && c.type === "text" && { pending }) };
-  });
+  const stored = clips.map(({ data, url, text, ...c }) => ({ ...c, text: text && text.length <= MAX_STORED_TEXT ? text : undefined }));
   localStorage.setItem(CLIPS, JSON.stringify(stored));
 }
 
-export function onClipsStored(listener: () => void) {
-  addEventListener("storage", (e) => e.key === CLIPS && listener());
+/** Calls back when another tab changed something. */
+export function onStored(state: () => void, clips: () => void) {
+  addEventListener("storage", (e) => {
+    if (e.key === STATE) state();
+    if (e.key === CLIPS) clips();
+  });
 }
+
+export const isForgotten = () => localStorage.getItem(STATE) === null;
 
 export function forget() {
   localStorage.removeItem(STATE);

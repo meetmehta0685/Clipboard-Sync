@@ -68,6 +68,9 @@ func TestBlocked(t *testing.T) {
 		{"private key", text("-----BEGIN OPENSSH PRIVATE KEY-----"), filtering, true},
 		{"secret far down", text(strings.Repeat("x ", 100_000) + "AKIAIOSFODNN7EXAMPLE"), filtering, true},
 		{"card", text("4111 1111 1111 1111"), filtering, true},
+		{"card with expiry and code", text("4111 1111 1111 1111 12/27 123"), filtering, true},
+		{"card after a number", text("2 4111111111111111 123"), filtering, true},
+		{"15-digit card", text("3782 822463 10005"), filtering, true},
 		{"card with a typo", text("4111 1111 1111 1112"), filtering, false},
 		{"phone number", text("call 555-123-4567"), filtering, false},
 	} {

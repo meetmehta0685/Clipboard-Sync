@@ -19,9 +19,8 @@ import (
 type Clip struct {
 	ID      string
 	Origin  string // device ID
-	Clock   int64
 	Type    string
-	Created time.Time
+	Created time.Time // when it was copied
 	Data    []byte
 }
 
@@ -58,7 +57,6 @@ func Open(path string, key []byte) (*Store, error) {
 	if _, err := db.Exec(`CREATE TABLE IF NOT EXISTS clips (
 		id      TEXT PRIMARY KEY,
 		origin  TEXT NOT NULL,
-		clock   INTEGER NOT NULL,
 		type    TEXT NOT NULL,
 		created INTEGER NOT NULL,
 		data    BLOB NOT NULL
@@ -74,8 +72,8 @@ func (s *Store) Close() error { return s.db.Close() }
 
 // Add inserts a clip and reports whether it is new.
 func (s *Store) Add(c Clip) (added bool, err error) {
-	res, err := s.db.Exec(`INSERT OR IGNORE INTO clips (id, origin, clock, type, created, data) VALUES (?, ?, ?, ?, ?, ?)`,
-		c.ID, c.Origin, c.Clock, c.Type, c.Created.UnixMilli(), crypto.Seal(s.key, c.Data, []byte(c.ID)))
+	res, err := s.db.Exec(`INSERT OR IGNORE INTO clips (id, origin, type, created, data) VALUES (?, ?, ?, ?, ?)`,
+		c.ID, c.Origin, c.Type, c.Created.UnixMilli(), crypto.Seal(s.key, c.Data, []byte(c.ID)))
 	if err != nil {
 		return false, err
 	}
@@ -83,7 +81,7 @@ func (s *Store) Add(c Clip) (added bool, err error) {
 	return n > 0, err
 }
 
-const newestFirst = ` ORDER BY clock DESC, origin DESC`
+const newestFirst = ` ORDER BY created DESC, rowid DESC`
 
 // Get returns the newest clip whose ID starts with prefix.
 func (s *Store) Get(prefix string) (Clip, error) {
@@ -100,11 +98,14 @@ func (s *Store) Get(prefix string) (Clip, error) {
 // List returns up to limit clips, newest first. With search, it returns only
 // text clips that contain it, ignoring case.
 func (s *Store) List(limit int, search string) ([]Clip, error) {
-	return s.query(limit, strings.ToLower(search), "")
+	if search == "" {
+		return s.query(limit, "", "")
+	}
+	return s.query(limit, strings.ToLower(search), `WHERE type = ?`, protocol.Text)
 }
 
 func (s *Store) query(limit int, search, where string, args ...any) ([]Clip, error) {
-	rows, err := s.db.Query(`SELECT id, origin, clock, type, created, data FROM clips `+where+newestFirst, args...)
+	rows, err := s.db.Query(`SELECT id, origin, type, created, data FROM clips `+where+newestFirst, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -114,14 +115,14 @@ func (s *Store) query(limit int, search, where string, args ...any) ([]Clip, err
 		var c Clip
 		var created int64
 		var sealed []byte
-		if err := rows.Scan(&c.ID, &c.Origin, &c.Clock, &c.Type, &created, &sealed); err != nil {
+		if err := rows.Scan(&c.ID, &c.Origin, &c.Type, &created, &sealed); err != nil {
 			return nil, err
 		}
 		if c.Data, err = crypto.Open(s.key, sealed, []byte(c.ID)); err != nil {
 			return nil, fmt.Errorf("history entry %s: %w", c.ID, err)
 		}
 		// The contents are encrypted, so SQL can't do the searching.
-		if search != "" && (c.Type != protocol.Text || !strings.Contains(strings.ToLower(string(c.Data)), search)) {
+		if !strings.Contains(strings.ToLower(string(c.Data)), search) {
 			continue
 		}
 		c.Created = time.UnixMilli(created)

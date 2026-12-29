@@ -69,30 +69,9 @@ func (t *Transport) session(ctx context.Context, inbox chan<- transport.Incoming
 	if err != nil {
 		return err
 	}
-	defer conn.ws.CloseNow()
-	ctx, cancel := context.WithCancelCause(ctx)
-	defer cancel(nil)
-
-	queue := transport.NewQueue()
 	defer t.queue.Store(nil)
-	go func() {
-		for m := queue.Next(ctx); m != nil; m = queue.Next(ctx) {
-			if err := conn.Send(ctx, m); err != nil {
-				cancel(err)
-				return
-			}
-		}
-	}()
-	go func() { cancel(conn.keepAlive(ctx)) }()
-
-	for {
-		m, err := conn.Recv(ctx)
-		if err != nil {
-			if cause := context.Cause(ctx); cause != nil {
-				return cause
-			}
-			return err
-		}
+	queue := transport.NewQueue()
+	return conn.Serve(ctx, queue, func(m *protocol.Message) {
 		if m.Ready {
 			t.log.Info("relay connected", "url", t.url)
 			t.queue.Store(queue)
@@ -101,11 +80,17 @@ func (t *Transport) session(ctx context.Context, inbox chan<- transport.Incoming
 		case inbox <- transport.Incoming{Msg: m, Via: t.Name(), Reply: queue.Push}:
 		case <-ctx.Done():
 		}
-	}
+	})
 }
 
-// Conn is a connection to a relay room.
+// Conn is a connection between a device and the relay. Both ends use it.
 type Conn struct{ ws *websocket.Conn }
+
+// NewConn wraps an open WebSocket.
+func NewConn(ws *websocket.Conn) *Conn {
+	ws.SetReadLimit(protocol.MaxFrame)
+	return &Conn{ws}
+}
 
 // Dial connects to the relay at url and joins the room in hello.
 func Dial(ctx context.Context, url string, hello *protocol.Hello) (*Conn, error) {
@@ -115,8 +100,7 @@ func Dial(ctx context.Context, url string, hello *protocol.Hello) (*Conn, error)
 	if err != nil {
 		return nil, err
 	}
-	ws.SetReadLimit(protocol.MaxFrame)
-	c := &Conn{ws}
+	c := NewConn(ws)
 	if err := c.Send(ctx, &protocol.Message{Hello: hello}); err != nil {
 		ws.CloseNow()
 		return nil, err
@@ -144,8 +128,34 @@ func (c *Conn) Recv(ctx context.Context) (*protocol.Message, error) {
 // sent before it.
 func (c *Conn) Close() error { return c.ws.Close(websocket.StatusNormalClosure, "") }
 
-// keepAlive pings the relay until it stops answering, which is how a laptop
-// that slept finds out that its connection is dead.
+// Serve sends what is in queue and passes what arrives to handle, until the
+// connection fails or ctx ends.
+func (c *Conn) Serve(ctx context.Context, queue *transport.Queue, handle func(*protocol.Message)) error {
+	defer c.ws.CloseNow()
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	go func() {
+		for m := queue.Next(ctx); m != nil; m = queue.Next(ctx) {
+			if err := c.Send(ctx, m); err != nil {
+				cancel(err)
+			}
+		}
+	}()
+	go func() { cancel(c.keepAlive(ctx)) }()
+	for {
+		m, err := c.Recv(ctx)
+		if cause := context.Cause(ctx); cause != nil {
+			return cause
+		}
+		if err != nil {
+			return err
+		}
+		handle(m)
+	}
+}
+
+// keepAlive pings the other end until it stops answering, which is how a
+// laptop that slept finds out that its connection is dead.
 func (c *Conn) keepAlive(ctx context.Context) error {
 	for {
 		select {

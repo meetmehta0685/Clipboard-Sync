@@ -64,7 +64,8 @@ export function Book({ sync }: { sync: Sync }) {
   }
 
   async function sendFile(file: File) {
-    if (file.type.startsWith("image/")) return send("image", { data: await toPng(file) });
+    const png = file.type.startsWith("image/") && (await toPng(file).catch(() => undefined)); // not every browser knows every format
+    if (png) return send("image", { data: png });
     return send("file", { text: file.name, data: new Uint8Array(await file.arrayBuffer()) });
   }
 
@@ -182,7 +183,7 @@ function Leaf({ clip, from, isNew, stamp, onCopy }: LeafProps) {
         </span>
       )}
       {gone && <span className="leaf-hint">This {type} was only kept until you closed the app ({size(clip.size)})</span>}
-      {clip.pending && <span className="leaf-hint">Waiting for the relay…</span>}
+      {clip.pending && !gone && <span className="leaf-hint">Waiting for the relay…</span>}
     </>
   );
   return (

@@ -2,7 +2,7 @@
 // leaves the clipboard to the user.
 import { equal, GroupKeys, openFrom, randomId } from "./crypto.ts";
 import { chunkCount, CHUNK_SIZE, decode, encode, fromText, MAX_CLIP_SIZE, toText, type Bytes, type Chunk, type Device, type Group, type Header, type Message } from "./protocol.ts";
-import { addDevices, load, loadClips, onClipsStored, saveClips, update, type Clip } from "./state.ts";
+import { addDevices, load, isForgotten, loadClips, onStored, saveClips, setGroup, update, type Clip } from "./state.ts";
 
 /** Clips kept in the list, and how many of those keep their images and files. */
 const MAX_CLIPS = 100;
@@ -36,10 +36,18 @@ export class Sync {
   #sent = new Map<string, (id: string) => void>(); // resolves publish, by clip ID
   #listeners = new Set<() => void>();
   #version = 0;
+  #cursor?: { gen: string; seq: number }; // the last relay message handled
 
   constructor() {
     setInterval(() => this.requestMissing(), STALL_AFTER / 2);
-    onClipsStored(() => this.#setClips([...this.clips, ...loadClips()], false));
+    onStored(
+      () => {
+        if (isForgotten()) return location.reload();
+        const { group } = load();
+        if (group && new GroupKeys(group.key).room !== this.#keys?.room) this.connect();
+      },
+      () => this.#show(this.#stored()),
+    );
     // Phones cut connections in the background without telling us.
     document.addEventListener("visibilitychange", () => {
       if (document.hidden) this.#hiddenAt = Date.now();
@@ -63,7 +71,9 @@ export class Sync {
   /** Connects to the group's room, replacing any connection there is. */
   connect() {
     clearTimeout(this.#retry);
-    this.#ws?.close();
+    const old = this.#ws;
+    this.#ws = undefined; // so that its onclose does nothing
+    old?.close();
     this.#uploads.clear();
     const { group, gen, seq } = load();
     if (!group) return;
@@ -89,7 +99,7 @@ export class Sync {
   /** Connects to the group this phone just joined. */
   switchGroup() {
     // What the old one hasn't received isn't for the new one.
-    this.#setClips(this.clips.map((c) => ({ ...c, pending: undefined })));
+    this.#save(this.#stored().map((c) => ({ ...c, pending: undefined })));
     this.connect();
   }
 
@@ -101,9 +111,9 @@ export class Sync {
     if (m.ready) {
       this.#backoff = 500;
       this.#changed("online");
-      for (const clip of this.clips.filter((c) => c.pending).reverse()) this.#upload(clip);
+      for (const clip of this.clips.filter((c) => c.pending).reverse()) this.#announce(clip);
     } else if (m.ack) {
-      this.#setClips(this.clips.map((c) => (c.id === m.ack ? { ...c, pending: undefined } : c)));
+      this.#save(this.#stored().map((c) => (c.id === m.ack ? { ...c, pending: undefined } : c)));
       this.#sent.get(m.ack)?.(m.ack);
       this.#sent.delete(m.ack);
     } else if (m.clip) {
@@ -121,8 +131,11 @@ export class Sync {
     } else if (m.rekey) {
       this.#onRekey(m.rekey);
     }
-    const { gen, seq = 0 } = m;
-    if (gen) {
+    if (m.gen) this.#cursor = { gen: m.gen, seq: m.seq ?? 0 };
+    // After a restart, the relay must repeat the clips that weren't complete.
+    if (this.#cursor && this.#partials.size === 0) {
+      const { gen, seq } = this.#cursor;
+      this.#cursor = undefined;
       update((s) => {
         if (s.gen !== gen || s.seq < seq) Object.assign(s, { gen, seq });
       });
@@ -138,8 +151,10 @@ export class Sync {
     update((s) => (s.clock = Math.max(s.clock, header.clock)));
     const chunks = new Array<Bytes | undefined>(chunkCount(header)).fill(undefined);
     chunks[0] = first;
-    this.#partials.set(header.id, { header, chunks, arrived: Date.now() });
-    this.#finish(header.id);
+    const p: Partial = { header, chunks, arrived: Date.now() };
+    this.#partials.set(header.id, p);
+    if (chunks.length > 1) this.#need(p);
+    else this.#finish(header.id);
   }
 
   #onChunk({ id, index, payload }: Chunk) {
@@ -165,13 +180,17 @@ export class Sync {
     if (end >= 0) this.#add({ ...header, text: toText(data.subarray(0, end)), data: data.subarray(end + 1) });
   }
 
+  #need({ header, chunks }: Partial) {
+    this.#send({ need: { id: header.id, indexes: chunks.flatMap((c, i) => (c ? [] : [i])) } });
+  }
+
   /** Asks for the chunks of clips that stopped arriving. */
   requestMissing() {
-    if (this.status !== "online") return;
     for (const [id, p] of this.#partials) {
+      if (this.status !== "online") p.arrived = Date.now(); // nobody to ask, so don't give up
       const idle = Date.now() - p.arrived;
       if (idle > GIVE_UP_AFTER) this.#partials.delete(id);
-      else if (idle > STALL_AFTER) this.#send({ need: { id, indexes: p.chunks.flatMap((c, i) => (c ? [] : [i])) } });
+      else if (idle > STALL_AFTER) this.#need(p);
     }
   }
 
@@ -183,14 +202,13 @@ export class Sync {
   }
 
   #onRekey(box: Bytes) {
-    const { priv, group } = load();
-    const opened = attempt(() => openFrom(priv, box, "clipsync rekey"));
+    const { id, priv, group, clock } = load();
+    const opened = attempt(() => openFrom(priv, box, "clipsync rekey " + this.#keys!.room));
     if (!opened || !group?.devices.some((d) => equal(d.pub, opened.sender))) return;
     const next = decode<Group>(toText(opened.plaintext));
-    // The epoch keeps the relay from replaying a key that a since removed
-    // device knows.
-    if (next.epoch <= group.epoch) return;
-    update((s) => (s.group = next));
+    setGroup(next, Math.max(clock, next.clock));
+    // Whoever hadn't received all of an image or file needs it under the new key.
+    this.#save(this.#stored().map((c) => (c.origin === id && c.data ? { ...c, pending: true } : c)));
     this.connect();
   }
 
@@ -202,17 +220,17 @@ export class Sync {
     if (clip.size > MAX_CLIP_SIZE) throw new Error("That is over the limit of 25 MB.");
     clip.clock = update((s) => s.clock++).clock;
     this.#add(clip);
-    this.#upload(clip);
+    if (this.status === "online") this.#announce(clip);
     return new Promise((resolve) => this.#sent.set(clip.id, resolve));
   }
 
-  #upload(clip: Clip) {
+  /** Sends a clip's header and first chunk. The relay asks for the others. */
+  #announce(clip: Clip) {
     const data = plaintext(clip);
-    if (!data || this.status !== "online") return;
+    if (!data) return;
     const { id, origin, clock, type, size, sent } = clip;
     const header: Header = { id, origin, clock, type, size, sent };
     this.#send({ clip: { ...header, payload: this.#keys!.sealChunk(header, 0, data.subarray(0, CHUNK_SIZE)) } });
-    this.#queueChunks(clip, data, Array.from({ length: chunkCount(clip) - 1 }, (_, i) => i + 1));
   }
 
   #queueChunks(clip: Clip, data: Bytes, indexes: number[]) {
@@ -238,25 +256,35 @@ export class Sync {
 
   #add(clip: Clip) {
     if (clip.data) clip.url = URL.createObjectURL(new Blob([clip.data], { type: clip.type === "image" ? "image/png" : "" }));
-    this.#setClips([clip, ...this.clips]);
+    this.#save([clip, ...this.#stored()]);
   }
 
-  #setClips(clips: Clip[], save = true) {
-    const old = this.clips;
+  /** The stored clips, which another tab may have changed, with what only this one has in memory. */
+  #stored(): Clip[] {
+    const mine = new Map(this.clips.map((c) => [c.id, c]));
+    return loadClips().map((c) => ({ ...c, ...mine.get(c.id), pending: c.pending }));
+  }
+
+  #save(clips: Clip[]) {
+    this.#show(clips);
+    saveClips(this.clips);
+  }
+
+  #show(clips: Clip[]) {
+    const before = [...this.clips, ...clips];
     this.clips = clips
       .filter((c, i) => clips.findIndex((x) => x.id === c.id) === i)
-      .sort((a, b) => b.clock - a.clock || (b.origin > a.origin ? 1 : -1))
+      .sort((a, b) => b.sent - a.sent)
       .slice(0, MAX_CLIPS);
     let media = 0;
     this.clips = this.clips.map((c) => (c.data && !c.pending && ++media > MAX_MEDIA ? { ...c, data: undefined, url: undefined } : c));
     const inUse = new Set(this.clips.map((c) => c.url));
-    for (const { url } of old) if (url && !inUse.has(url)) URL.revokeObjectURL(url);
-    if (save) saveClips(this.clips);
+    for (const { url } of before) if (url && !inUse.has(url)) URL.revokeObjectURL(url);
     this.#changed();
   }
 
   clear() {
-    this.#setClips([]);
+    this.#save([]);
   }
 }
 

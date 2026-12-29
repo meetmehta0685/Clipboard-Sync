@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/ecdh"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -25,22 +26,29 @@ type vectors struct {
 	Roster    *protocol.Message `json:"roster"`
 	Recipient []byte            `json:"recipient"` // private key
 	Sender    []byte            `json:"sender"`    // public key
-	Rekey     *protocol.Message `json:"rekey"`     // a config.Group sealed to recipient
-	Derived   []byte            `json:"derived"`   // from the group key for the purpose "test"
+	// A config.Group sealed from sender to recipient, as engine and pairing do.
+	Rekey   *protocol.Message `json:"rekey"`
+	Code    []byte            `json:"code"` // of the invite that Welcome answers
+	Welcome *protocol.Message `json:"welcome"`
+	Derived []byte            `json:"derived"` // from the group key for the purpose "test"
 }
 
 const (
-	rekeyContext = "clipsync rekey"
-	groupJSON    = `{"key":"%s","epoch":2,"devices":[]}`
+	code      = "0123456789abcdef"
+	groupJSON = `{"key":"%s","clock":100,"devices":[]}`
 )
 
 func makeVectors() vectors {
 	key, sender, recipient := NewGroupKey(), NewIdentity(), NewIdentity()
 	clip := &protocol.Clip{ID: "CLIP", Origin: "DEVICE", Clock: 42, Type: protocol.Text, Size: protocol.ChunkSize + 1, Sent: 1700000000000}
 	clip.Payload = key.SealChunk(clip, 0, []byte("chunk 0 ✓"))
-	box, err := SealTo(sender, recipient.PublicKey().Bytes(), fmt.Appendf(nil, groupJSON, base64.StdEncoding.EncodeToString(NewGroupKey())), rekeyContext)
-	if err != nil {
-		panic(err)
+	group := func(context string) []byte {
+		payload := fmt.Appendf(nil, groupJSON, base64.StdEncoding.EncodeToString(NewGroupKey()))
+		box, err := SealTo(sender, recipient.PublicKey().Bytes(), payload, context)
+		if err != nil {
+			panic(err)
+		}
+		return box
 	}
 	return vectors{
 		GroupKey:  key,
@@ -50,7 +58,9 @@ func makeVectors() vectors {
 		Roster:    &protocol.Message{Roster: key.SealRoster([]byte("roster"))},
 		Recipient: recipient.Bytes(),
 		Sender:    sender.PublicKey().Bytes(),
-		Rekey:     &protocol.Message{Rekey: box},
+		Rekey:     &protocol.Message{Rekey: group("clipsync rekey " + key.Room())},
+		Code:      []byte(code),
+		Welcome:   &protocol.Message{Welcome: group("clipsync welcome " + hex.EncodeToString([]byte(code)))},
 		Derived:   Derive(key, "test", 16),
 	}
 }
@@ -89,11 +99,13 @@ func TestVectors(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sender, got, err := OpenFrom(me, v.Rekey.Rekey, rekeyContext)
-	if err != nil || !bytes.Contains(got, []byte(`"epoch":2`)) {
-		t.Errorf("rekey: got %q, %v", got, err)
-	}
-	if !bytes.Equal(sender, v.Sender) {
-		t.Error("rekey: wrong sender")
+	for context, box := range map[string][]byte{
+		"clipsync rekey " + v.Room:                             v.Rekey.Rekey,
+		"clipsync welcome " + hex.EncodeToString([]byte(code)): v.Welcome.Welcome,
+	} {
+		sender, got, err := OpenFrom(me, box, context)
+		if err != nil || !bytes.Equal(sender, v.Sender) || !bytes.Contains(got, []byte(`"clock":100`)) {
+			t.Errorf("%s: got %q from %x, %v", context, got, sender, err)
+		}
 	}
 }

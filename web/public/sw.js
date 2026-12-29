@@ -11,16 +11,12 @@ self.addEventListener("fetch", (e) => {
   e.respondWith(
     (async () => {
       const cache = await caches.open(CACHE);
-      try {
-        const res = await fetch(e.request);
-        // By path, because the query may hold text someone shared.
-        if (res.ok) e.waitUntil(cache.put(pathname, res.clone()));
-        return res;
-      } catch (err) {
-        const saved = await cache.match(pathname);
-        if (saved) return saved;
-        throw err;
-      }
+      const res = await fetch(e.request).catch(() => Response.error());
+      // By path, because the query may hold text someone shared.
+      if (res.ok) e.waitUntil(cache.put(pathname, res.clone()));
+      // A proxy in front of a stopped relay answers with an error of its own.
+      const failed = res.type === "error" || res.status >= 500;
+      return (failed && (await cache.match(pathname))) || res;
     })(),
   );
 });

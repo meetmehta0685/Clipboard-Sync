@@ -1,7 +1,7 @@
 // The joining side of internal/pairing.
 import { derive, equal, openFrom, publicKey, roomName, seal, toHex } from "./crypto.ts";
 import { decode, encode, fromBase64, fromText, toText, type Bytes, type Group, type Message } from "./protocol.ts";
-import { load, update } from "./state.ts";
+import { load, setGroup } from "./state.ts";
 import { relayUrl } from "./sync.ts";
 
 export interface Invite {
@@ -48,7 +48,7 @@ export async function join({ key, code }: Invite) {
         }
       };
     });
-    update((s) => (s.group = group));
+    setGroup(group);
   } finally {
     clearTimeout(timeout);
     ws.close();

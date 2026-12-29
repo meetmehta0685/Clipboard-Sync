@@ -53,14 +53,19 @@ type Engine struct {
 	watcher    watcher
 	paused     bool
 	skipped    int
-	key        crypto.GroupKey // what transports were created for
+	key        crypto.GroupKey
 	transports []transport.Transport
 	clock      int64 // highest Lamport time seen
 	latest     stamp // of the clip last on the clipboard
 	received   map[string]bool
 	partials   map[string]*partial
 	outbox     []*outgoing
-	subs       map[chan Event]bool
+	// unannounced is set until the relay has our latest device list.
+	unannounced bool
+	// The last relay message handled, saved once all clips are complete.
+	relayGen string
+	relaySeq uint64
+	subs     map[chan Event]bool
 }
 
 // stamp orders clips.
@@ -102,7 +107,7 @@ type outgoing struct {
 
 // New creates an engine for a profile. Run starts it.
 func New(state *config.State, cb clipboard.Clipboard, history *store.Store, connect Connect, log *slog.Logger) *Engine {
-	clock := state.Clock()
+	group := state.Group()
 	return &Engine{
 		state:      state,
 		history:    history,
@@ -112,8 +117,9 @@ func New(state *config.State, cb clipboard.Clipboard, history *store.Store, conn
 		stallAfter: 2 * time.Second,
 		regroup:    make(chan struct{}, 1),
 		watcher:    watcher{cb: cb, count: -1},
-		clock:      clock,
-		latest:     stamp{clock: clock},
+		key:        group.Key,
+		clock:      group.Clock,
+		latest:     stamp{clock: group.Clock},
 		received:   map[string]bool{},
 		partials:   map[string]*partial{},
 		subs:       map[chan Event]bool{},
@@ -165,16 +171,9 @@ func (e *Engine) Run(ctx context.Context) {
 // is called.
 func (e *Engine) runTransports(ctx context.Context, inbox chan<- transport.Incoming) {
 	for ctx.Err() == nil {
-		key := e.state.Group().Key
-		transports := e.connect(key)
 		e.mu.Lock()
-		if !bytes.Equal(key, e.key) {
-			// The rest of what we were being sent under the old key won't come.
-			for id := range e.partials {
-				e.forget(id)
-			}
-		}
-		e.key, e.transports = key, transports
+		transports := e.connect(e.key)
+		e.transports = transports
 		e.mu.Unlock()
 
 		session, cancel := context.WithCancel(ctx)
@@ -195,21 +194,41 @@ func (e *Engine) runTransports(ctx context.Context, inbox chan<- transport.Incom
 	}
 }
 
-// SwitchGroup reconnects after this device joined or left a group. What the old
-// one hasn't received isn't for the new one.
-func (e *Engine) SwitchGroup() {
-	e.mu.Lock()
-	e.outbox = nil
-	e.mu.Unlock()
-	e.Regroup()
-}
-
 // Regroup reconnects after the group key or the connection settings changed.
 func (e *Engine) Regroup() {
 	select {
 	case e.regroup <- struct{}{}:
 	default: // already pending
 	}
+}
+
+// SwitchGroup calls change, which makes this device join or leave a group, and
+// starts afresh in the new one.
+func (e *Engine) SwitchGroup(change func() error) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if err := change(); err != nil {
+		return err
+	}
+	e.outbox = nil // not for the new group
+	e.unannounced = false
+	e.clock = e.state.Group().Clock
+	e.latest = stamp{clock: e.clock}
+	e.keyChanged()
+	return nil
+}
+
+// keyChanged moves the engine to the group key in its state.
+func (e *Engine) keyChanged() {
+	e.key = e.state.Group().Key
+	e.transports = nil
+	for id := range e.partials { // the rest won't come
+		e.forget(id)
+	}
+	for _, out := range e.outbox {
+		out.acked = false // nobody has it under the new key
+	}
+	e.Regroup()
 }
 
 func (e *Engine) broadcast(m *protocol.Message) {
@@ -251,27 +270,22 @@ func (e *Engine) send(typ string, data []byte) (id string, err error) {
 		e.outbox = slices.Delete(e.outbox, 0, 1)
 	}
 	e.record("sent", &clip, data)
-	for _, m := range e.seal(out) {
-		e.broadcast(m)
-	}
+	e.broadcast(e.sealHeader(out))
 	return clip.ID, nil
 }
 
-// seal encrypts a clip into the messages that carry it.
-func (e *Engine) seal(out *outgoing) []*protocol.Message {
+// sealHeader encrypts the message that announces a clip. It has the first
+// chunk, which for most clips is all there is.
+func (e *Engine) sealHeader(out *outgoing) *protocol.Message {
 	clip := out.clip
-	msgs := []*protocol.Message{{Clip: &clip}}
-	i := 0
-	for data := range slices.Chunk(out.data, protocol.ChunkSize) {
-		payload := e.key.SealChunk(&out.clip, i, data)
-		if i == 0 {
-			clip.Payload = payload
-		} else {
-			msgs = append(msgs, &protocol.Message{Chunk: &protocol.Chunk{ID: clip.ID, Index: i, Payload: payload}})
-		}
-		i++
-	}
-	return msgs
+	clip.Payload = e.sealChunk(out, 0)
+	return &protocol.Message{Clip: &clip}
+}
+
+func (e *Engine) sealChunk(out *outgoing, index int) []byte {
+	start := index * protocol.ChunkSize
+	end := min(start+protocol.ChunkSize, len(out.data))
+	return e.key.SealChunk(&out.clip, index, out.data[start:end])
 }
 
 func (e *Engine) advance(clock int64) {
@@ -291,10 +305,15 @@ func (e *Engine) sendCopied() bool {
 	if err != nil {
 		e.log.Debug("cannot read the clipboard", "err", err)
 	}
-	if !ok || e.paused {
+	if !ok {
+		return false
+	}
+	if e.paused {
+		e.watcher.skipped()
 		return false
 	}
 	if reason := blocked(c, e.state.Settings()); reason != "" {
+		e.watcher.skipped()
 		e.skipped++
 		e.log.Info("not syncing clip", "reason", reason)
 		return false
@@ -310,20 +329,22 @@ func (e *Engine) handle(in transport.Incoming) {
 	m := in.Msg
 	switch {
 	case m.Ready:
-		e.resend(in.Reply)
+		e.catchUp(in.Reply)
+	case m.Ack == protocol.RosterAck:
+		e.unannounced = false
 	case m.Ack != "":
 		if out := e.sent(m.Ack); out != nil {
 			out.acked = true
 		}
 	case m.Clip != nil:
-		e.handleClip(m.Clip, in.Via)
+		e.handleClip(m.Clip, in)
 	case m.Chunk != nil:
 		e.handleChunk(m.Chunk, in.Via)
 	case m.Need != nil:
 		if out := e.sent(m.Need.ID); out != nil {
-			for i, chunk := range e.seal(out) {
-				if i > 0 && slices.Contains(m.Need.Indexes, i) {
-					in.Reply(chunk)
+			for _, i := range m.Need.Indexes {
+				if i > 0 && i < out.clip.Chunks() {
+					in.Reply(&protocol.Message{Chunk: &protocol.Chunk{ID: m.Need.ID, Index: i, Payload: e.sealChunk(out, i)}})
 				}
 			}
 		}
@@ -333,7 +354,11 @@ func (e *Engine) handle(in transport.Incoming) {
 		e.handleRekey(m.Rekey)
 	}
 	if m.Gen != "" {
-		if err := e.state.SetRelayCursor(m.Gen, m.Seq); err != nil {
+		e.relayGen, e.relaySeq = m.Gen, m.Seq
+	}
+	// After a restart, the relay must repeat the clips that weren't complete.
+	if e.relayGen != "" && len(e.partials) == 0 {
+		if err := e.state.SetRelayCursor(e.relayGen, e.relaySeq); err != nil {
 			e.log.Error("cannot save the relay cursor", "err", err)
 		}
 	}
@@ -347,25 +372,26 @@ func (e *Engine) sent(id string) *outgoing {
 	return e.outbox[i]
 }
 
-// resend sends the relay the clips it hasn't acknowledged: those copied while
-// it was unreachable, or lost with the previous connection.
-func (e *Engine) resend(reply func(*protocol.Message)) {
+// catchUp sends the relay what it hasn't acknowledged: whatever changed while it
+// was unreachable, or got lost with the previous connection.
+func (e *Engine) catchUp(reply func(*protocol.Message)) {
+	if e.unannounced {
+		reply(e.sealRoster())
+	}
 	for _, out := range e.outbox {
 		if !out.acked {
-			for _, m := range e.seal(out) {
-				reply(m)
-			}
+			reply(e.sealHeader(out))
 		}
 	}
 }
 
-func (e *Engine) handleClip(c *protocol.Clip, via string) {
+func (e *Engine) handleClip(c *protocol.Clip, in transport.Incoming) {
 	if e.received[c.ID] || c.Size <= 0 || c.Size > protocol.MaxClipSize {
 		return
 	}
 	first, err := e.key.OpenChunk(c, 0, c.Payload)
 	if err != nil {
-		e.log.Warn("ignoring clip", "id", c.ID, "via", via, "err", err)
+		e.log.Warn("ignoring clip", "id", c.ID, "via", in.Via, "err", err)
 		return
 	}
 	// Only now is the header known to be genuine.
@@ -377,7 +403,11 @@ func (e *Engine) handleClip(c *protocol.Clip, via string) {
 	p := &partial{clip: c, chunks: make([][]byte, c.Chunks()), arrived: time.Now()}
 	p.chunks[0] = first
 	e.partials[c.ID] = p
-	e.finish(p, via)
+	if missing := p.missing(); missing != nil {
+		in.Reply(&protocol.Message{Need: &protocol.Need{ID: c.ID, Indexes: missing}})
+		return
+	}
+	e.finish(p, in.Via)
 }
 
 func (e *Engine) handleChunk(c *protocol.Chunk, via string) {
@@ -392,14 +422,13 @@ func (e *Engine) handleChunk(c *protocol.Chunk, via string) {
 	}
 	p.chunks[c.Index] = data
 	p.arrived = time.Now()
-	e.finish(p, via)
+	if p.missing() == nil {
+		e.finish(p, via)
+	}
 }
 
-// finish delivers a clip if it is complete.
+// finish delivers a complete clip.
 func (e *Engine) finish(p *partial, via string) {
-	if p.missing() != nil {
-		return
-	}
 	clip := p.clip
 	delete(e.partials, clip.ID)
 	data := bytes.Join(p.chunks, nil)
@@ -438,7 +467,10 @@ func (e *Engine) finish(p *partial, via string) {
 // requestMissing asks for the chunks of clips that stopped arriving.
 func (e *Engine) requestMissing() {
 	if !slices.ContainsFunc(e.transports, transport.Transport.Connected) {
-		return // nobody to ask
+		for _, p := range e.partials {
+			p.arrived = time.Now() // nobody to ask, so don't give up
+		}
+		return
 	}
 	for id, p := range e.partials {
 		switch {
@@ -463,11 +495,16 @@ func (e *Engine) forget(id string) {
 
 // AnnounceDevices sends the group this device's list of its members.
 func (e *Engine) AnnounceDevices() {
-	roster, _ := json.Marshal(e.state.Group().Devices)
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	e.broadcast(&protocol.Message{Roster: e.key.SealRoster(roster)})
+	e.unannounced = true
+	e.broadcast(e.sealRoster())
 	e.emit("info", "device list changed")
+}
+
+func (e *Engine) sealRoster() *protocol.Message {
+	roster, _ := json.Marshal(e.state.Group().Devices)
+	return &protocol.Message{Roster: e.key.SealRoster(roster)}
 }
 
 func (e *Engine) handleRoster(box []byte) {
@@ -490,7 +527,9 @@ func (e *Engine) handleRoster(box []byte) {
 	}
 }
 
-const rekeyContext = "clipsync rekey"
+// rekeyContext ties a new group key to the one it replaces, so the relay can't
+// replay it later to bring back a key that a since removed device knows.
+func rekeyContext(old crypto.GroupKey) string { return "clipsync rekey " + old.Room() }
 
 // RemoveDevice moves everyone but the given device to a new group key, so it
 // can't read anything sent from now on. deliver must get the messages it is
@@ -504,14 +543,14 @@ func (e *Engine) RemoveDevice(id string, deliver func([]*protocol.Message) error
 	if len(keep) == len(g.Devices) {
 		return fmt.Errorf("no device with ID %q", id)
 	}
-	next := config.Group{Key: crypto.NewGroupKey(), Epoch: g.Epoch + 1, Devices: keep}
+	next := config.Group{Key: crypto.NewGroupKey(), Clock: g.Clock, Devices: keep}
 	payload, _ := json.Marshal(next)
 	var msgs []*protocol.Message
 	for _, d := range keep {
 		if d.ID == e.state.DeviceID() {
 			continue
 		}
-		box, err := crypto.SealTo(e.state.Identity, d.Pub, payload, rekeyContext)
+		box, err := crypto.SealTo(e.state.Identity, d.Pub, payload, rekeyContext(g.Key))
 		if err != nil {
 			return fmt.Errorf("encrypt the new key for %s: %w", d.Name, err)
 		}
@@ -526,42 +565,43 @@ func (e *Engine) RemoveDevice(id string, deliver func([]*protocol.Message) error
 	}
 	e.mu.Unlock()
 	time.Sleep(300 * time.Millisecond) // let LAN peers get it before we hang up
-	return e.changeGroup(next)
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.changeKey(next)
 }
 
-func (e *Engine) changeGroup(g config.Group) error {
+func (e *Engine) changeKey(g config.Group) error {
+	g.Clock = max(g.Clock, e.clock)
+	e.advance(g.Clock)
 	if err := e.state.JoinGroup(g); err != nil {
 		return err
 	}
-	e.log.Info("group key rotated", "epoch", g.Epoch)
-	e.Regroup()
+	e.log.Info("group key changed")
+	e.keyChanged()
 	return nil
 }
 
 func (e *Engine) handleRekey(box []byte) {
-	sender, payload, err := crypto.OpenFrom(e.state.Identity, box, rekeyContext)
+	sender, payload, err := crypto.OpenFrom(e.state.Identity, box, rekeyContext(e.key))
 	if err != nil {
 		return // for another device
 	}
-	current := e.state.Group()
+	if !slices.ContainsFunc(e.state.Group().Devices, func(d config.Device) bool { return bytes.Equal(d.Pub, sender) }) {
+		return
+	}
 	var next config.Group
 	if err := json.Unmarshal(payload, &next); err != nil {
 		e.log.Warn("ignoring new group key", "err", err)
 		return
 	}
-	// The epoch keeps the relay from replaying a key that a since removed
-	// device knows.
-	if next.Epoch <= current.Epoch || !slices.ContainsFunc(current.Devices, func(d config.Device) bool { return bytes.Equal(d.Pub, sender) }) {
-		return
-	}
-	if err := e.changeGroup(next); err != nil {
+	if err := e.changeKey(next); err != nil {
 		e.log.Error("cannot save the new group key", "err", err)
 	}
 }
 
 // record adds a clip to the history and reports whether it wasn't there yet.
 func (e *Engine) record(event string, c *protocol.Clip, data []byte) bool {
-	clip := store.Clip{ID: c.ID, Origin: c.Origin, Clock: c.Clock, Type: c.Type, Created: time.UnixMilli(c.Sent), Data: data}
+	clip := store.Clip{ID: c.ID, Origin: c.Origin, Type: c.Type, Created: time.UnixMilli(c.Sent), Data: data}
 	added, err := e.history.Add(clip)
 	if err != nil {
 		e.log.Error("cannot save clip to history", "err", err)

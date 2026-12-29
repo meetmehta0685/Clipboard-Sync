@@ -126,29 +126,29 @@ func Invite(ctx context.Context, state *config.State, show func(link string)) (c
 	}
 }
 
-// Join replaces this device's group with that of the device that made link,
-// and returns that device's name.
-func Join(ctx context.Context, state *config.State, link string) (inviter string, err error) {
+// Join gets the group of the device that made link, and that device's name. It
+// makes this device use the same relay.
+func Join(ctx context.Context, state *config.State, link string) (group config.Group, inviter string, err error) {
 	inv, err := parseLink(link)
 	if err != nil {
-		return "", err
+		return group, "", err
 	}
 	if bytes.Equal(inv.key, state.Identity.PublicKey().Bytes()) {
-		return "", errors.New("this link is for another device to use")
+		return group, "", errors.New("this link is for another device to use")
 	}
 	conn, err := inv.dial(ctx)
 	if err != nil {
-		return "", err
+		return group, "", err
 	}
 	defer conn.Close()
 	me, _ := json.Marshal(config.Device{ID: state.DeviceID(), Name: state.Settings().Name, Pub: state.Identity.PublicKey().Bytes()})
 	if err := conn.Send(ctx, &protocol.Message{Join: crypto.Seal(inv.joinKey(), me, nil)}); err != nil {
-		return "", err
+		return group, "", err
 	}
 	for {
 		m, err := conn.Recv(ctx)
 		if err != nil {
-			return "", fmt.Errorf("no answer from %s: %w", inv.name, err)
+			return group, "", fmt.Errorf("no answer from %s: %w", inv.name, err)
 		}
 		if m.Welcome == nil {
 			continue
@@ -157,13 +157,9 @@ func Join(ctx context.Context, state *config.State, link string) (inviter string
 		if err != nil || !bytes.Equal(sender, inv.key) {
 			continue // not from the inviter
 		}
-		var group config.Group
 		if err := json.Unmarshal(b, &group); err != nil {
-			return "", err
+			return group, "", err
 		}
-		if err := state.Set("relay", inv.relay); err != nil {
-			return "", err
-		}
-		return inv.name, state.JoinGroup(group)
+		return group, inv.name, state.Set("relay", inv.relay)
 	}
 }

@@ -38,6 +38,14 @@ func (w *watcher) poll() (clipboard.Content, bool, error) {
 	return c, len(bytes.TrimSpace(c.Data)) > 0, nil
 }
 
+// skipped makes copying the last content again count as a new copy, where the
+// change count can tell.
+func (w *watcher) skipped() {
+	if _, ok := w.cb.ChangeCount(); ok {
+		w.hash = [sha256.Size]byte{}
+	}
+}
+
 // write puts c on the clipboard without a later poll taking it for a copy.
 func (w *watcher) write(c clipboard.Content) error {
 	if err := w.cb.Write(c); err != nil {

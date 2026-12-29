@@ -23,7 +23,7 @@ var secretPatterns = []struct {
 	{"JWT", regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}`)},
 }
 
-var cardNumber = regexp.MustCompile(`\b(?:\d[ -]?){12,18}\d\b`)
+var cardNumber = regexp.MustCompile(`\b(?:\d{4}[ -]?){3}\d{4}\b|\b3\d{3}[ -]?\d{6}[ -]?\d{5}\b`)
 
 // blocked returns why a copied clip must stay on this device, or "".
 func blocked(c clipboard.Content, s config.Settings) string {

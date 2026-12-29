@@ -1,6 +1,6 @@
 {
-  "group_key": "g8be0AR5AG17uThbtteOrSTdtJxHlp7IAsBOWlbMYig=",
-  "room": "d221322aa8749567255b432c990c5ee6",
+  "group_key": "fM+ARQlhH0YTLBZZrn4KKKOEspi4gOY7yVvaFp/Yb1g=",
+  "room": "6a5b9aa5dd70ed7b3caa3e7f3bb5872f",
   "clip": {
     "clip": {
       "id": "CLIP",
@@ -9,23 +9,27 @@
       "type": "text",
       "size": 262145,
       "sent": 1700000000000,
-      "payload": "uUfaynC6NxrlfePkuYOQR6eyjfyQpN6bSWfLtno5GHis6Y4XeV3H4+A+0geFdAM+wMSj"
+      "payload": "W3r1h8S6GZl368CDgfXGC29eNNmESaIE7UnrkVxUaU6ZzAoLKjRfnpakpdAtJsxBBue1"
     }
   },
   "chunk": {
     "chunk": {
       "id": "CLIP",
       "index": 1,
-      "payload": "h6zHNfy/ruolITqMPN2esvCTaAXcFk0D1VmNjXMXfm5+n55btoT7nSVps8PT/x8="
+      "payload": "oMzXSxdLoltLKkKP/ge+GS+TN1DDSJbgpOnalPPpa4dJi/ICQoa0g4sXnmFeiNE="
     }
   },
   "roster": {
-    "roster": "ILjF0ONCo9mklp11zMuyk2QhF7mKWmpBn//boekiW0BGIwW46pgkV4xk2BVg3A=="
+    "roster": "PpEniu1Lp8HoEDAJzUIFDo2qDAMXad87xXTQJLguy2thEKuVUVKQFQn1BsWLuA=="
   },
-  "recipient": "5oHqm2izX0nWLeeB+bI9fvmnM1aO0xiGqnEVok4bSpc=",
-  "sender": "JzUAmoTW1ero7SfErDGAEK7UkENxW3wPZQAa8jTREno=",
+  "recipient": "Rsn1stjkwk5R/zFrqOtD7Fx5pmv1wCSw2rMrxv03x98=",
+  "sender": "ge2lvkiFysustHDP7gXcc7yJYVGLCKUkU09c/K2fFF4=",
   "rekey": {
-    "rekey": "thHoAjktRk0ss774aX8DaamCynAqUblrPggAjnYvZjwnNQCahNbV6ujtJ8SsMYAQrtSQQ3FbfA9lABryNNESenWXD+hbNWwOI83Mv7yLM0ZJu0t/4yghfr3Ovg9fP0Y4QyXwk4tx8hkUj+1a5SHOKZoHqT8gKtkSPevqM0H3BTXVjxMvoCE9VbEGpNjkdxfHWdHQohe4s1ODELnzDpix19sPJurSmA+5W0eldDfLMix8FbEQKA=="
+    "rekey": "08MwDWUOFvv64dX0VkQj0gd+djWVVWoVH8DUvtOBVmeB7aW+SIXKy6y0cM/uBdxzvIlhUYsIpSRTT1z8rZ8UXivMdGw+vHnnR5GCPGUSXD3/Mx8z3UT3j2wZ373PzuN+ko2HwYmj3+HpdiVTtCNl/tXzz4cPwkpCcb/UOHtJrLJnOA+o/QLCd79B3oIqEnXkxHmiTERwilcRPSPVGE4tJqCu1DGTyRBVWgE5/+crWt59t+SYnvt+"
   },
-  "derived": "4VFWlNOfnzZTsBgHi7yarA=="
+  "code": "MDEyMzQ1Njc4OWFiY2RlZg==",
+  "welcome": {
+    "welcome": "cS44zTn10Mo99lVLv4BRJG73KCfxH040rZnnuKQCHEiB7aW+SIXKy6y0cM/uBdxzvIlhUYsIpSRTT1z8rZ8UXtssJxg7ntmXT+LsO60IaXtL4GAJFe9fRbuXngttIjg/0ofdG53PFrOtoEKaRrU6PVbvlksW1KcJgObJlVHRtpboHpV+k2N5FwWi8l1N4WRUi0Wfdcf2oqBKu5BIFNeVl7gF/dYZk7sRmxo5S4/giT0YPlA4g4G3"
+  },
+  "derived": "hfsmEHrFOQRN5j/Mp9r6gA=="
 }

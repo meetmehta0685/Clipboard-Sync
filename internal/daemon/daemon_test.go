@@ -144,18 +144,18 @@ func TestEndToEnd(t *testing.T) {
 	}
 
 	a.call("DELETE", "/devices/"+c.status().Device, nil, "", nil)
-	eventually(t, "b to get the new key", func() bool { return b.status().Epoch == 2 && b.status().Transports["relay"] })
+	eventually(t, "b to get the new key", func() bool { return b.status().Devices == 2 && b.status().Transports["relay"] })
 	eventually(t, "a to reconnect", func() bool { return a.status().Transports["relay"] })
 	a.copyText("without c")
 	eventually(t, "a clip under the new key", b.has("without c"))
-	if c.has("without c")() || c.status().Epoch != 1 {
+	if c.has("without c")() || c.status().Devices != 3 {
 		t.Fatal("c is still in the group")
 	}
 }
 
 func TestSettingsAndErrors(t *testing.T) {
 	d := start(t, "a", "")
-	d.call("PUT", "/config/name", url.Values{"value": {"renamed"}}, "", nil)
+	d.call("PUT", "/config/Name", url.Values{"value": {"renamed"}}, "", nil)
 	if s := d.status(); s.Name != "renamed" {
 		t.Errorf("name is %q", s.Name)
 	}

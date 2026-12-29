@@ -26,7 +26,7 @@ func TestStore(t *testing.T) {
 		{ID: "AC3", Type: protocol.File, Data: []byte("quick.txt\x00body")},
 		{ID: "AD4", Type: protocol.Text, Data: []byte("quick again")},
 	} {
-		c.Origin, c.Clock, c.Created = "dev", int64(i+1), now.Add(time.Duration(i)*time.Hour)
+		c.Origin, c.Created = "dev", now.Add(time.Duration(i)*time.Hour)
 		if added, err := s.Add(c); err != nil || !added {
 			t.Fatal(added, err)
 		}
@@ -55,7 +55,7 @@ func TestStore(t *testing.T) {
 	expect(ids(10, "QUICK"), "AD4", "AA1")
 
 	c, err := s.Get("AA")
-	if err != nil || string(c.Data) != "The Quick fox" || !c.Created.Equal(now) || c.Clock != 1 || c.Origin != "dev" {
+	if err != nil || string(c.Data) != "The Quick fox" || !c.Created.Equal(now) || c.Origin != "dev" {
 		t.Fatalf("got %+v, %v", c, err)
 	}
 	if _, err := s.Get("zz"); err == nil {

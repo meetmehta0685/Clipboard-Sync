@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import { derive, equal, GroupKeys, open, openFrom, seal } from "../src/crypto.ts";
-import { fromText, toText, type Group } from "../src/protocol.ts";
+import { decode, fromText, toText, type Group } from "../src/protocol.ts";
 import { vectors as v } from "./vectors.ts";
 
 const keys = new GroupKeys(v.group_key);
@@ -20,9 +20,9 @@ test("opens what Go sealed", () => {
   assert.throws(() => keys.openChunk({ ...header, clock: 43 }, 0, payload));
   assert.equal(toText(keys.openRoster(v.roster.roster!)), "roster");
 
-  const { sender, plaintext } = openFrom(v.recipient, v.rekey.rekey!, "clipsync rekey");
+  const { sender, plaintext } = openFrom(v.recipient, v.rekey.rekey!, "clipsync rekey " + v.room);
   assert.ok(equal(sender, v.sender));
-  assert.equal((JSON.parse(toText(plaintext)) as Group).epoch, 2);
+  assert.equal(decode<Group>(toText(plaintext)).clock, 100);
   assert.throws(() => openFrom(v.recipient, v.rekey.rekey!, "other"));
 });
 

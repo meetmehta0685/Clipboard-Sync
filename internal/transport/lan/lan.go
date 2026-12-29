@@ -146,7 +146,7 @@ func (t *Transport) discovered(e *zeroconf.ServiceEntry) {
 		}
 	}
 	addrs := append(e.AddrIPv4, e.AddrIPv6...)
-	if len(addrs) == 0 || t.PeerKey(id) == nil {
+	if len(addrs) == 0 {
 		return
 	}
 	t.mu.Lock()

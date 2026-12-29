@@ -29,7 +29,7 @@ func TestStateSurvivesReload(t *testing.T) {
 	r := load(t, dir)
 	gen, seq := r.RelayCursor()
 	if r.DeviceID() != s.DeviceID() || !r.Identity.Equal(s.Identity) || r.Group().Key.Room() != s.Group().Key.Room() ||
-		r.Settings() != s.Settings() || r.Clock() != 9 || gen != "g" || seq != 5 {
+		r.Settings() != s.Settings() || r.Group().Clock != 9 || gen != "g" || seq != 5 {
 		t.Fatal("state changed on reload")
 	}
 	if self, _ := r.Device(r.DeviceID()); self.Name != "laptop" {
@@ -113,7 +113,7 @@ func TestRelayCursor(t *testing.T) {
 
 func TestLeaveGroup(t *testing.T) {
 	s := load(t, t.TempDir())
-	if err := s.JoinGroup(Group{Key: crypto.NewGroupKey(), Epoch: 4, Devices: []Device{s.self(), {ID: "x"}}}); err != nil {
+	if err := s.JoinGroup(Group{Key: crypto.NewGroupKey(), Devices: []Device{s.self(), {ID: "x"}}}); err != nil {
 		t.Fatal(err)
 	}
 	old := s.Group()
