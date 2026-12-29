@@ -1,65 +1,78 @@
-// Package clipboard abstracts the OS clipboard behind a small interface so the
-// rest of clipsync can be tested against an in-memory implementation.
+// Package clipboard reads and writes the system clipboard.
 package clipboard
 
 import (
-	"crypto/sha256"
+	"context"
 	"errors"
+	"time"
+
+	"golang.design/x/clipboard"
+
+	"github.com/meetmehta0685/Clipboard-Sync/internal/protocol"
 )
 
-// Type is the kind of content on the clipboard.
-type Type string
-
-const (
-	Text  Type = "text"
-	Image Type = "image" // always PNG-encoded
-	File  Type = "file"  // only produced by explicit sends, never by the watcher
-)
-
-// Content is a single clipboard value.
+// Content is a clipboard value.
 type Content struct {
-	Type Type
+	Type string // protocol.Text or protocol.Image; empty if there is nothing we can sync
 	Data []byte
-	// Name is the file name for File content.
-	Name string
-	// Concealed is set when the source app marked the value as sensitive
-	// (password managers set org.nspasteboard.ConcealedType on macOS or
-	// ExcludeClipboardContentFromMonitorProcessing on Windows). Concealed
-	// content must never leave the device.
+	// Concealed is set when the app that copied it, such as a password
+	// manager, marked it as sensitive. It must never leave the device.
 	Concealed bool
 }
 
-// Empty reports whether there is nothing worth syncing.
-func (c Content) Empty() bool { return len(c.Data) == 0 }
-
-// Hash is a local, unkeyed fingerprint used for change detection and the
-// echo-loop guard. It never goes on the wire (see protocol for the keyed hash).
-func (c Content) Hash() [32]byte {
-	h := sha256.New()
-	h.Write([]byte(c.Type))
-	h.Write([]byte{0})
-	h.Write(c.Data)
-	var out [32]byte
-	copy(out[:], h.Sum(nil))
-	return out
-}
-
-// Clipboard reads and writes the system clipboard.
+// Clipboard is the system clipboard or a stand-in for it.
 type Clipboard interface {
-	// Read returns the current clipboard content. An empty Content with a nil
-	// error means the clipboard holds nothing we understand.
 	Read() (Content, error)
-	// Write replaces the clipboard content.
 	Write(Content) error
+	// ChangeCount returns a number that changes whenever the clipboard does.
+	// ok is false if the platform has none and the clipboard must be read to
+	// find out.
+	ChangeCount() (n int64, ok bool)
 }
 
-// ChangeCounter is implemented by clipboards that expose a cheap,
-// monotonically changing counter (NSPasteboard.changeCount on macOS,
-// GetClipboardSequenceNumber on Windows). The watcher uses it to avoid
-// reading and hashing the full clipboard on every poll.
-type ChangeCounter interface {
-	ChangeCount() int64
+// System returns the system clipboard.
+func System() (Clipboard, error) { return system{}, clipboard.Init() }
+
+type system struct{}
+
+// timeout bounds each call: on Linux the data comes from another app, which
+// may hang.
+const timeout = 2 * time.Second
+
+func (s system) Read() (Content, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	before, _ := s.ChangeCount()
+
+	c := Content{Type: protocol.Text}
+	var err error
+	if c.Data, err = clipboard.Read(ctx, clipboard.FmtText); errors.Is(err, clipboard.ErrNoData) {
+		c.Type = protocol.Image
+		c.Data, err = clipboard.Read(ctx, clipboard.FmtImage)
+	}
+	if errors.Is(err, clipboard.ErrNoData) {
+		return Content{}, nil
+	}
+	if err != nil {
+		return Content{}, err
+	}
+	if c.Concealed, err = clipboard.Sensitive(ctx); err != nil {
+		return Content{}, err
+	}
+	// Don't judge a password by the marker of whatever replaced it.
+	if after, _ := s.ChangeCount(); after != before {
+		return Content{}, errors.New("clipboard changed while reading it")
+	}
+	return c, nil
 }
 
-// ErrUnsupported is returned when the platform has no clipboard backend.
-var ErrUnsupported = errors.New("clipboard: unsupported platform")
+func (system) Write(c Content) error {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	format := clipboard.FmtText
+	if c.Type == protocol.Image {
+		format = clipboard.FmtImage
+	}
+	_, err := clipboard.Write(ctx, format, c.Data)
+	return err
+}

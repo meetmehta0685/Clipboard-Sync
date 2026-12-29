@@ -2,52 +2,32 @@ package clipboard
 
 import (
 	"errors"
-	"fmt"
 	"os"
-	"sync"
+
+	"github.com/meetmehta0685/Clipboard-Sync/internal/protocol"
 )
 
-// FileClipboard stores text in a file. It lets you run several daemons on
-// one machine (which would otherwise share one system clipboard) and drive
-// them from a shell: `echo hi > a.txt` "copies" on device A.
-type FileClipboard struct {
-	Path string
-	mu   sync.Mutex
-	n    int64
-	last string
-}
+// File is the path of a text file that stands in for the clipboard, so that
+// several daemons can run on one machine without sharing its clipboard.
+type File string
 
-func (f *FileClipboard) Read() (Content, error) {
-	b, err := os.ReadFile(f.Path)
+func (f File) Read() (Content, error) {
+	b, err := os.ReadFile(string(f))
 	if errors.Is(err, os.ErrNotExist) {
 		return Content{}, nil
 	}
-	return Content{Type: Text, Data: b}, err
+	return Content{Type: protocol.Text, Data: b}, err
 }
 
-func (f *FileClipboard) Write(c Content) error {
-	if c.Type != Text {
-		return errors.New("clipboard: file clipboard only holds text")
+func (f File) Write(c Content) error {
+	if c.Type != protocol.Text {
+		return errors.New("a file clipboard only holds text")
 	}
-	tmp := f.Path + ".tmp"
+	tmp := string(f) + ".tmp"
 	if err := os.WriteFile(tmp, c.Data, 0o600); err != nil {
 		return err
 	}
-	return os.Rename(tmp, f.Path)
+	return os.Rename(tmp, string(f))
 }
 
-// ChangeCount changes whenever the file's size or modification time does.
-func (f *FileClipboard) ChangeCount() int64 {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	fi, err := os.Stat(f.Path)
-	key := ""
-	if err == nil {
-		key = fmt.Sprintf("%d/%d", fi.ModTime().UnixNano(), fi.Size())
-	}
-	if key != f.last {
-		f.last = key
-		f.n++
-	}
-	return f.n
-}
+func (File) ChangeCount() (int64, bool) { return 0, false }

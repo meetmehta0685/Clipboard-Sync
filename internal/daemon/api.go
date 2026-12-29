@@ -3,236 +3,150 @@ package daemon
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 	"io"
 	"net/http"
 	"strconv"
 	"time"
 
-	"github.com/meetmehta0685/Clipboard-Sync/internal/clipboard"
 	"github.com/meetmehta0685/Clipboard-Sync/internal/config"
+	"github.com/meetmehta0685/Clipboard-Sync/internal/engine"
 	"github.com/meetmehta0685/Clipboard-Sync/internal/pairing"
+	"github.com/meetmehta0685/Clipboard-Sync/internal/protocol"
 )
 
-// HistoryItem is a history entry as returned by the API.
+// Status is the answer to GET /status.
+type Status struct {
+	engine.Status
+	Device  string `json:"device"` // this device's ID
+	Name    string `json:"name"`
+	Relay   string `json:"relay"`
+	Epoch   int    `json:"epoch"`
+	Devices int    `json:"devices"`
+}
+
+// HistoryItem is an element of the answer to GET /history.
 type HistoryItem struct {
 	ID      string    `json:"id"`
-	Origin  string    `json:"origin"`
-	Device  string    `json:"device"`
-	Type    string    `json:"type"`
-	Size    int64     `json:"size"`
+	Device  string    `json:"device"` // name of the device that sent it
 	Created time.Time `json:"created"`
-	Local   bool      `json:"local"`
 	Preview string    `json:"preview"`
 }
 
-// StatusResponse is GET /status.
-type StatusResponse struct {
-	Status   any    `json:"status"`
-	RelayURL string `json:"relay_url"`
-	LAN      bool   `json:"lan"`
+// Invitation is a line of the answer to POST /invite: first the link, then
+// the device that used it or what went wrong.
+type Invitation struct {
+	Link   string         `json:"link,omitempty"`
+	Device *config.Device `json:"device,omitempty"`
+	Error  string         `json:"error,omitempty"`
 }
 
-func writeJSON(w http.ResponseWriter, v any) {
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(v)
-}
-
-func httpError(w http.ResponseWriter, code int, err error) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(code)
-	_ = json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
-}
-
-// Handler returns the local API.
-func (d *Daemon) Handler() http.Handler {
+// handler serves the API. Every answer is JSON; /invite and /events send
+// several values as things happen.
+func (d *daemon) handler() http.Handler {
 	mux := http.NewServeMux()
+	handle := func(pattern string, f func(*http.Request) (any, error)) {
+		mux.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) {
+			v, err := f(r)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(v)
+		})
+	}
 
-	mux.HandleFunc("GET /status", func(w http.ResponseWriter, r *http.Request) {
-		s := d.St.Settings()
-		writeJSON(w, StatusResponse{Status: d.Engine.Status(), RelayURL: s.RelayURL, LAN: s.LAN})
+	handle("GET /status", func(*http.Request) (any, error) {
+		s, g := d.state.Settings(), d.state.Group()
+		return Status{Status: d.engine.Status(), Device: d.state.DeviceID(), Name: s.Name, Relay: s.Relay, Epoch: g.Epoch, Devices: len(g.Devices)}, nil
+	})
+	handle("POST /pause", func(*http.Request) (any, error) {
+		d.engine.Pause(true)
+		return nil, nil
+	})
+	handle("POST /resume", func(*http.Request) (any, error) {
+		d.engine.Pause(false)
+		return nil, nil
 	})
 
-	mux.HandleFunc("GET /history", func(w http.ResponseWriter, r *http.Request) {
-		limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
-		if limit <= 0 {
-			limit = 20
-		}
-		clips, err := d.History.List(limit, r.URL.Query().Get("q"))
+	handle("GET /history", func(r *http.Request) (any, error) {
+		limit, err := strconv.Atoi(r.FormValue("limit"))
 		if err != nil {
-			httpError(w, 500, err)
-			return
+			return nil, err
 		}
-		names := map[string]string{}
-		for _, dev := range d.St.Devices() {
-			names[dev.ID] = dev.Name
-		}
-		items := make([]HistoryItem, 0, len(clips))
+		clips, err := d.history.List(limit, r.FormValue("search"))
+		items := []HistoryItem{}
 		for _, c := range clips {
-			items = append(items, HistoryItem{ID: c.ID, Origin: c.Origin, Device: names[c.Origin], Type: c.Type,
-				Size: c.Size, Created: c.Created, Local: c.Local, Preview: c.Preview(120)})
+			from, _ := d.state.Device(c.Origin)
+			items = append(items, HistoryItem{ID: c.ID, Device: from.Name, Created: c.Created, Preview: c.Preview(120)})
 		}
-		writeJSON(w, items)
+		return items, err
 	})
-
-	mux.HandleFunc("POST /copy", func(w http.ResponseWriter, r *http.Request) {
-		if err := d.Engine.Copy(r.URL.Query().Get("id")); err != nil {
-			httpError(w, 404, err)
-			return
-		}
-		writeJSON(w, map[string]bool{"ok": true})
-	})
-
-	mux.HandleFunc("POST /clear", func(w http.ResponseWriter, r *http.Request) {
-		if err := d.History.Clear(); err != nil {
-			httpError(w, 500, err)
-			return
-		}
-		writeJSON(w, map[string]bool{"ok": true})
-	})
-
-	mux.HandleFunc("POST /pause", func(w http.ResponseWriter, r *http.Request) {
-		d.Engine.Pause(true)
-		writeJSON(w, map[string]bool{"paused": true})
-	})
-	mux.HandleFunc("POST /resume", func(w http.ResponseWriter, r *http.Request) {
-		d.Engine.Pause(false)
-		writeJSON(w, map[string]bool{"paused": false})
-	})
-
-	mux.HandleFunc("GET /devices", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, d.St.Devices())
-	})
-
-	mux.HandleFunc("POST /devices/remove", func(w http.ResponseWriter, r *http.Request) {
-		if err := d.RemoveDevice(r.Context(), r.URL.Query().Get("id")); err != nil {
-			httpError(w, 400, err)
-			return
-		}
-		writeJSON(w, map[string]bool{"ok": true})
-	})
-
-	mux.HandleFunc("POST /send", func(w http.ResponseWriter, r *http.Request) {
-		body, err := io.ReadAll(io.LimitReader(r.Body, d.St.Settings().MaxClipBytes+1))
+	handle("DELETE /history", func(*http.Request) (any, error) { return nil, d.history.Clear() })
+	handle("POST /copy", func(r *http.Request) (any, error) { return nil, d.engine.Copy(r.FormValue("id")) })
+	handle("POST /send", func(r *http.Request) (any, error) {
+		data, err := io.ReadAll(http.MaxBytesReader(nil, r.Body, protocol.MaxClipSize))
 		if err != nil {
-			httpError(w, 400, err)
-			return
+			return nil, err
 		}
-		c := clipboard.Content{Type: clipboard.Text, Data: body}
-		if name := r.URL.Query().Get("name"); name != "" {
-			c = clipboard.Content{Type: clipboard.File, Name: name, Data: body}
+		if name := r.URL.Query().Get("file"); name != "" {
+			return d.engine.Send(protocol.File, append([]byte(name+"\x00"), data...))
 		}
-		// Use the daemon's context: chunks keep sending after this request ends.
-		id, err := d.Engine.Publish(d.runCtx(), c)
-		if err != nil {
-			httpError(w, 400, err)
-			return
-		}
-		writeJSON(w, map[string]string{"id": id})
+		return d.engine.Send(protocol.Text, data)
 	})
 
-	// POST /pair/invite streams two NDJSON lines: the invite link, then the
-	// device that joined (or an error).
-	mux.HandleFunc("POST /pair/invite", func(w http.ResponseWriter, r *http.Request) {
+	handle("GET /devices", func(*http.Request) (any, error) { return d.state.Group().Devices, nil })
+	handle("DELETE /devices/{id}", func(r *http.Request) (any, error) {
+		return nil, d.removeDevice(r.Context(), r.PathValue("id"))
+	})
+	handle("POST /leave", func(*http.Request) (any, error) {
+		defer d.engine.SwitchGroup()
+		return nil, d.state.LeaveGroup()
+	})
+	handle("POST /join", func(r *http.Request) (any, error) {
+		ctx, cancel := context.WithTimeout(r.Context(), time.Minute)
+		defer cancel()
+		inviter, err := pairing.Join(ctx, d.state, r.FormValue("link"))
+		if err != nil {
+			return nil, err
+		}
+		d.engine.SwitchGroup()
+		return inviter, nil
+	})
+	mux.HandleFunc("POST /invite", func(w http.ResponseWriter, r *http.Request) {
 		ctx, cancel := context.WithTimeout(r.Context(), 10*time.Minute)
 		defer cancel()
-		host, err := pairing.NewHost(ctx, d.St)
+		device, err := pairing.Invite(ctx, d.state, func(link string) { push(w, Invitation{Link: link}) })
 		if err != nil {
-			httpError(w, 502, err)
+			push(w, Invitation{Error: err.Error()})
 			return
 		}
-		w.Header().Set("Content-Type", "application/x-ndjson")
-		enc := json.NewEncoder(w)
-		_ = enc.Encode(map[string]string{"link": host.Invite.Link()})
-		if f, ok := w.(http.Flusher); ok {
-			f.Flush()
-		}
-		dev, err := host.Wait(ctx)
-		if err != nil {
-			_ = enc.Encode(map[string]string{"error": err.Error()})
-			return
-		}
-		if err := d.Engine.AnnounceDevices(d.runCtx()); err != nil {
-			d.Log.Warn("announce devices failed", "err", err)
-		}
-		_ = enc.Encode(map[string]config.Device{"device": dev})
+		d.engine.AnnounceDevices()
+		push(w, Invitation{Device: &device})
 	})
 
-	mux.HandleFunc("POST /pair/join", func(w http.ResponseWriter, r *http.Request) {
-		var req struct {
-			Link string `json:"link"`
+	handle("GET /config", func(*http.Request) (any, error) { return d.state.Settings(), nil })
+	handle("PUT /config/{key}", func(r *http.Request) (any, error) {
+		key := r.PathValue("key")
+		if err := d.state.Set(key, r.FormValue("value")); err != nil {
+			return nil, err
 		}
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			httpError(w, 400, err)
-			return
+		switch key {
+		case "relay", "lan", "lan_port":
+			d.engine.Regroup()
+		case "name":
+			d.engine.AnnounceDevices()
 		}
-		ctx, cancel := context.WithTimeout(r.Context(), 2*time.Minute)
-		defer cancel()
-		inv, err := pairing.Join(ctx, d.St, req.Link, "desktop")
-		if err != nil {
-			httpError(w, 400, err)
-			return
-		}
-		d.Engine.Regroup()
-		writeJSON(w, map[string]any{"ok": true, "inviter": inv.Name, "devices": len(d.St.Devices())})
+		return nil, nil
 	})
 
-	mux.HandleFunc("GET /config", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, d.St.File())
-	})
-
-	mux.HandleFunc("POST /config", func(w http.ResponseWriter, r *http.Request) {
-		var req struct{ Key, Value string }
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			httpError(w, 400, err)
-			return
-		}
-		var setErr error
-		if err := d.St.Update(func(f *config.File) { setErr = config.Set(f, req.Key, req.Value) }); err != nil {
-			httpError(w, 500, err)
-			return
-		}
-		if setErr != nil {
-			httpError(w, 400, setErr)
-			return
-		}
-		if f, err := FilterFrom(d.St.Settings()); err == nil {
-			d.Watcher.SetFilter(f)
-		}
-		switch req.Key {
-		case "relay_url", "lan", "lan_port", "name":
-			d.Engine.Regroup() // restart transports with the new settings
-		}
-		writeJSON(w, map[string]bool{"ok": true})
-	})
-
-	mux.HandleFunc("POST /leave", func(w http.ResponseWriter, r *http.Request) {
-		if err := d.St.LeaveGroup(); err != nil {
-			httpError(w, 500, err)
-			return
-		}
-		d.Engine.Regroup()
-		writeJSON(w, map[string]bool{"ok": true})
-	})
-
-	// GET /events is a Server-Sent Events stream of engine events.
 	mux.HandleFunc("GET /events", func(w http.ResponseWriter, r *http.Request) {
-		fl, ok := w.(http.Flusher)
-		if !ok {
-			httpError(w, 500, fmt.Errorf("streaming unsupported"))
-			return
-		}
-		w.Header().Set("Content-Type", "text/event-stream")
-		w.Header().Set("Cache-Control", "no-cache")
-		ch, cancel := d.Engine.Subscribe()
+		events, cancel := d.engine.Subscribe()
 		defer cancel()
-		fl.Flush()
+		_ = http.NewResponseController(w).Flush() // tells the client it is subscribed
 		for {
 			select {
-			case ev := <-ch:
-				b, _ := json.Marshal(ev)
-				fmt.Fprintf(w, "data: %s\n\n", b)
-				fl.Flush()
+			case ev := <-events:
+				push(w, ev)
 			case <-r.Context().Done():
 				return
 			}
@@ -241,9 +155,7 @@ func (d *Daemon) Handler() http.Handler {
 	return mux
 }
 
-func (d *Daemon) runCtx() context.Context {
-	if d.ctx != nil {
-		return d.ctx
-	}
-	return context.Background()
+func push(w http.ResponseWriter, v any) {
+	_ = json.NewEncoder(w).Encode(v)
+	_ = http.NewResponseController(w).Flush()
 }

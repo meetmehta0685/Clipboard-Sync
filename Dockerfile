@@ -1,7 +1,7 @@
-# Relay server + phone PWA in one small image.
+# The relay server with the phone app.
 FROM node:24-alpine AS web
-WORKDIR /src/web
-RUN corepack enable
+WORKDIR /src
+RUN npm install --global pnpm@11
 COPY web/package.json web/pnpm-lock.yaml ./
 RUN pnpm install --frozen-lockfile
 COPY web/ ./
@@ -11,11 +11,12 @@ FROM golang:1.27-alpine AS relay
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
-COPY . .
-RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /relay ./cmd/relay
+COPY cmd/relay cmd/relay
+COPY internal internal
+RUN CGO_ENABLED=0 go build -o /relay ./cmd/relay
 
 FROM gcr.io/distroless/static-debian12:nonroot
 COPY --from=relay /relay /relay
-COPY --from=web /src/web/out /web
+COPY --from=web /src/dist /web
 EXPOSE 8787
-ENTRYPOINT ["/relay", "-addr", ":8787", "-web", "/web"]
+ENTRYPOINT ["/relay", "-web", "/web"]

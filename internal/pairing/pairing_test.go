@@ -1,166 +1,111 @@
 package pairing
 
 import (
-	"bytes"
 	"context"
-	"io"
 	"log/slog"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/meetmehta0685/Clipboard-Sync/internal/clipboard"
 	"github.com/meetmehta0685/Clipboard-Sync/internal/config"
-	"github.com/meetmehta0685/Clipboard-Sync/internal/crypto"
-	"github.com/meetmehta0685/Clipboard-Sync/internal/engine"
 	"github.com/meetmehta0685/Clipboard-Sync/internal/hub"
 	"github.com/meetmehta0685/Clipboard-Sync/internal/keystore"
-	"github.com/meetmehta0685/Clipboard-Sync/internal/protocol"
-	"github.com/meetmehta0685/Clipboard-Sync/internal/transport"
-	"github.com/meetmehta0685/Clipboard-Sync/internal/transport/relay"
-	"github.com/meetmehta0685/Clipboard-Sync/internal/watcher"
 )
 
-func quiet() *slog.Logger { return slog.New(slog.NewTextHandler(io.Discard, nil)) }
-
-func relayURL(t *testing.T) string {
-	srv := httptest.NewServer(hub.New(hub.DefaultConfig(), quiet()))
-	t.Cleanup(srv.Close)
-	return "ws" + strings.TrimPrefix(srv.URL, "http") + "/ws"
-}
-
 func newState(t *testing.T, name, relay string) *config.State {
-	st, err := config.Load(t.TempDir(), &keystore.Memory{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	_ = st.Update(func(f *config.File) { f.Name = name; f.Settings.RelayURL = relay })
-	return st
-}
-
-func TestLinkRoundTrip(t *testing.T) {
-	inv := &Invite{V: 1, Relay: "wss://relay.example.com/ws", Device: "d", Name: "Mac", Pub: make([]byte, 32), Code: make([]byte, 16)}
-	link := inv.Link()
-	if !strings.HasPrefix(link, "https://relay.example.com/pair#") {
-		t.Fatalf("link %s", link)
-	}
-	back, err := ParseLink(link)
-	if err != nil || back.Name != "Mac" {
-		t.Fatalf("parse: %v", err)
-	}
-	if _, err := ParseLink("https://example.com/#garbage"); err == nil {
-		t.Fatal("garbage accepted")
-	}
-}
-
-func pair(t *testing.T, ctx context.Context, inviter, joiner *config.State) config.Device {
 	t.Helper()
-	host, err := NewHost(ctx, inviter)
+	dir := t.TempDir()
+	s, err := config.Load(dir, keystore.File(filepath.Join(dir, "secrets.json")))
 	if err != nil {
 		t.Fatal(err)
 	}
-	got := make(chan config.Device, 1)
-	errc := make(chan error, 1)
-	go func() {
-		d, err := host.Wait(ctx)
-		if err != nil {
-			errc <- err
-			return
+	for key, value := range map[string]string{"name": name, "relay": relay} {
+		if err := s.Set(key, value); err != nil {
+			t.Fatal(err)
 		}
-		got <- d
-	}()
-	if _, err := Join(ctx, joiner, host.Invite.Link(), "desktop"); err != nil {
-		t.Fatal(err)
 	}
-	select {
-	case d := <-got:
-		return d
-	case err := <-errc:
-		t.Fatal(err)
-	}
-	return config.Device{}
+	return s
+}
+
+func startRelay(t *testing.T) string {
+	srv := httptest.NewServer(hub.New(hub.Limits{RoomMessages: 50, RoomBytes: 1 << 20, TotalBytes: 1 << 20}, slog.New(slog.DiscardHandler)))
+	t.Cleanup(srv.Close)
+	return srv.URL
 }
 
 func TestPairing(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
-	url := relayURL(t)
-	laptop, desktop := newState(t, "laptop", url), newState(t, "desktop", url)
-	if bytes.Equal(laptop.Group().Key[:], desktop.Group().Key[:]) {
-		t.Fatal("fresh devices should start in different groups")
-	}
+	laptop := newState(t, "Meet's laptop & co", startRelay(t))
+	desktop := newState(t, "desktop", "")
 
-	d := pair(t, ctx, laptop, desktop)
-	if d.ID != desktop.DeviceID() || !bytes.Equal(d.Pub, desktop.Identity().Public()) {
-		t.Fatal("inviter recorded the wrong device")
-	}
-	if !bytes.Equal(laptop.Group().Key[:], desktop.Group().Key[:]) {
-		t.Fatal("devices do not share the group key")
-	}
-	if len(laptop.Devices()) != 2 || len(desktop.Devices()) != 2 {
-		t.Fatalf("device lists: %d / %d", len(laptop.Devices()), len(desktop.Devices()))
-	}
-}
+	links := make(chan string, 1)
+	var added config.Device
+	var inviteErr error
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		added, inviteErr = Invite(ctx, laptop, func(link string) { links <- link })
+	}()
+	link := <-links
 
-func TestWrongCodeIgnored(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-	url := relayURL(t)
-	laptop, attacker := newState(t, "laptop", url), newState(t, "attacker", url)
-	host, err := NewHost(ctx, laptop)
+	// Someone who found the room but doesn't know the code gets nothing.
+	inv, err := parseLink(link)
 	if err != nil {
 		t.Fatal(err)
 	}
-	// The attacker can find the room (say the relay leaked it) but does not
-	// know the code, so its MAC is wrong.
-	conn, err := relay.Dial(ctx, url, &protocol.Hello{Room: crypto.PairRoom(host.Invite.Code), Pair: true})
-	if err != nil {
-		t.Fatal(err)
+	if _, err := Join(ctx, laptop, link); err == nil {
+		t.Fatal("a device paired with itself")
 	}
-	ph := &protocol.PairHello{Device: attacker.DeviceID(), Name: "evil", Pub: attacker.Identity().Public(), MAC: make([]byte, 32)}
-	_ = conn.Send(ctx, &protocol.Message{Kind: protocol.KindPairHello, PairHello: ph})
+	impostor := inv
+	impostor.key = newState(t, "impostor", "").Identity.PublicKey().Bytes()
+	short, stop := context.WithTimeout(ctx, 200*time.Millisecond)
+	defer stop()
+	if _, err := Join(short, newState(t, "victim", ""), impostor.link()); err == nil {
+		t.Fatal("took a group from someone other than the inviter")
+	}
+	<-done
+	if inviteErr != nil {
+		t.Fatal(inviteErr)
+	}
 
-	wctx, wcancel := context.WithTimeout(ctx, 500*time.Millisecond)
-	defer wcancel()
-	if _, err := host.Wait(wctx); err == nil {
-		t.Fatal("host accepted a hello without the code")
+	// The victim used up that invite, so make another.
+	done = make(chan struct{})
+	go func() {
+		defer close(done)
+		added, inviteErr = Invite(ctx, laptop, func(link string) { links <- link })
+	}()
+	inviter, err := Join(ctx, desktop, " "+<-links+"\n")
+	if err != nil || inviter != "Meet's laptop & co" {
+		t.Fatalf("joined %q, %v", inviter, err)
 	}
-	if len(laptop.Devices()) != 1 {
-		t.Fatal("attacker was added to the group")
+	<-done
+	if inviteErr != nil || added.Name != "desktop" {
+		t.Fatalf("added %q, %v", added.Name, inviteErr)
+	}
+	a, b := laptop.Group(), desktop.Group()
+	if a.Key.Room() != b.Key.Room() || a.Epoch != b.Epoch || desktop.Settings().Relay != laptop.Settings().Relay {
+		t.Fatal("they aren't in the same group")
+	}
+	for _, s := range []*config.State{laptop, desktop} {
+		for _, id := range []string{laptop.DeviceID(), desktop.DeviceID()} {
+			if _, ok := s.Device(id); !ok {
+				t.Errorf("%s doesn't know %s", s.Settings().Name, id)
+			}
+		}
 	}
 }
 
-// TestEndToEndOverRelay pairs two devices and syncs a clip through a real
-// relay server with real WebSocket clients.
-func TestEndToEndOverRelay(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-	url := relayURL(t)
-	a, b := newState(t, "a", url), newState(t, "b", url)
-	pair(t, ctx, a, b)
-
-	run := func(st *config.State) *clipboard.Memory {
-		cb := clipboard.NewMemory()
-		w := watcher.New(cb, 10*time.Millisecond, watcher.Filter{}, quiet())
-		e := engine.New(engine.Options{State: st, Watcher: w, Log: quiet(), Transports: func(g *crypto.GroupKey) []transport.Transport {
-			return []transport.Transport{relay.New(st.Settings().RelayURL, func() *protocol.Hello {
-				gen, seq := st.RelayCursor()
-				return &protocol.Hello{V: protocol.Version, Room: g.RoomID(), Token: g.RoomToken(), Device: st.DeviceID(), Gen: gen, Since: seq}
-			}, quiet())}
-		}})
-		go e.Run(ctx)
-		return cb
+func TestParseLinkRejectsPartialLinks(t *testing.T) {
+	link := invite{relay: "https://relay.example", name: "x", key: make([]byte, 32), code: make([]byte, 16)}.link()
+	if _, err := parseLink(link); err != nil {
+		t.Fatal(err)
 	}
-	cbA, cbB := run(a), run(b)
-	time.Sleep(300 * time.Millisecond)
-
-	cbA.SetText("over the relay")
-	for cbB.Text() != "over the relay" {
-		select {
-		case <-ctx.Done():
-			t.Fatal("clip never arrived over the relay")
-		case <-time.After(20 * time.Millisecond):
+	for _, bad := range []string{"", "https://relay.example/", strings.Replace(link, "code=AA", "code=", 1), strings.Replace(link, "key=", "k=", 1), link[:len(link)/2]} {
+		if _, err := parseLink(bad); err == nil {
+			t.Errorf("accepted %q", bad)
 		}
 	}
 }

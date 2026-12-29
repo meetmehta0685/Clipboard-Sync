@@ -3,11 +3,15 @@ package engine
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"errors"
 	"fmt"
-	"io"
 	"log/slog"
-	"math/rand/v2"
+	mathrand "math/rand/v2"
+	"os"
 	"path/filepath"
+	"slices"
+	"sync"
 	"testing"
 	"time"
 
@@ -15,286 +19,513 @@ import (
 	"github.com/meetmehta0685/Clipboard-Sync/internal/config"
 	"github.com/meetmehta0685/Clipboard-Sync/internal/crypto"
 	"github.com/meetmehta0685/Clipboard-Sync/internal/keystore"
+	"github.com/meetmehta0685/Clipboard-Sync/internal/protocol"
 	"github.com/meetmehta0685/Clipboard-Sync/internal/store"
 	"github.com/meetmehta0685/Clipboard-Sync/internal/transport"
-	"github.com/meetmehta0685/Clipboard-Sync/internal/transport/memnet"
-	"github.com/meetmehta0685/Clipboard-Sync/internal/watcher"
 )
 
+// memory is a clipboard in memory.
+type memory struct {
+	mu      sync.Mutex
+	content clipboard.Content
+	count   int64
+	writes  int // by the engine
+	err     error
+}
+
+func (m *memory) Read() (clipboard.Content, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.content, m.err
+}
+
+func (m *memory) set(c clipboard.Content) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.content = c
+	m.count++
+}
+
+func (m *memory) Write(c clipboard.Content) error {
+	m.set(c)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.writes++
+	return nil
+}
+
+func (m *memory) ChangeCount() (int64, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.count, true
+}
+
+func (m *memory) copyText(s string) { m.set(text(s)) }
+
+func (m *memory) text() string {
+	c, _ := m.Read()
+	return string(c.Data)
+}
+
+func text(s string) clipboard.Content {
+	return clipboard.Content{Type: protocol.Text, Data: []byte(s)}
+}
+
+// network connects the engines in the same room.
+type network struct {
+	name     string
+	maxDelay time.Duration // reorders messages
+	loss     float64       // of chunks
+
+	mu    sync.Mutex
+	nodes map[*node]bool
+}
+
+func newNetwork(name string) *network { return &network{name: name, nodes: map[*node]bool{}} }
+
+type node struct {
+	net   *network
+	room  string
+	queue *transport.Queue
+}
+
+func (n *node) Name() string    { return n.net.name }
+func (n *node) Connected() bool { return true }
+
+func (n *node) Run(ctx context.Context, inbox chan<- transport.Incoming) error {
+	n.net.mu.Lock()
+	n.net.nodes[n] = true
+	n.net.mu.Unlock()
+	defer func() {
+		n.net.mu.Lock()
+		delete(n.net.nodes, n)
+		n.net.mu.Unlock()
+	}()
+	for m := n.queue.Next(ctx); m != nil; m = n.queue.Next(ctx) {
+		select {
+		case inbox <- transport.Incoming{Msg: m, Via: n.Name(), Reply: n.Send}:
+		case <-ctx.Done():
+		}
+	}
+	return ctx.Err()
+}
+
+func (n *node) Send(m *protocol.Message) {
+	n.net.mu.Lock()
+	defer n.net.mu.Unlock()
+	for peer := range n.net.nodes {
+		if peer == n || peer.room != n.room || (m.Chunk != nil && mathrand.Float64() < n.net.loss) {
+			continue
+		}
+		received, err := protocol.Decode(protocol.Encode(m))
+		if err != nil {
+			panic(err)
+		}
+		if n.net.maxDelay == 0 {
+			peer.queue.Push(received)
+		} else {
+			time.AfterFunc(mathrand.N(n.net.maxDelay), func() { peer.queue.Push(received) })
+		}
+	}
+}
+
 type device struct {
-	name string
-	cb   *clipboard.Memory
-	st   *config.State
-	e    *Engine
-	h    *store.Store
-	eps  []*memnet.Endpoint
+	*Engine
+	cb *memory
 }
 
-func quiet() *slog.Logger { return slog.New(slog.NewTextHandler(io.Discard, nil)) }
-
-// newGroup creates n devices sharing one group key, each joined to every
-// given network (e.g. a "lan" and a "relay" network for multipath tests).
-func newGroup(t *testing.T, ctx context.Context, n int, nets ...*memnet.Network) []*device {
+// newGroup creates paired devices that aren't running yet.
+func newGroup(t *testing.T, names []string, nets ...*network) (devices []device) {
 	t.Helper()
-	g, _ := crypto.NewGroupKey(1)
-	var devs []*device
-	var members []config.Device
-	for i := range n {
-		name := string(rune('a' + i))
-		st, err := config.Load(t.TempDir(), &keystore.Memory{})
+	group := config.Group{Key: crypto.NewGroupKey(), Epoch: 1}
+	for _, name := range names {
+		dir := t.TempDir()
+		state, err := config.Load(dir, keystore.File(filepath.Join(dir, "secrets.json")))
 		if err != nil {
 			t.Fatal(err)
 		}
-		_ = st.Update(func(f *config.File) {
-			f.DeviceID, f.Name = "dev-"+name, name
-			f.Settings.MaxClipBytes = 1 << 20
-			f.Settings.DownloadDir = t.TempDir()
-		})
-		members = append(members, config.Device{ID: "dev-" + name, Name: name, Pub: st.Identity().Public()})
-		devs = append(devs, &device{name: name, cb: clipboard.NewMemory(), st: st})
+		if err := errors.Join(state.Set("name", name), state.Set("download_dir", filepath.Join(dir, "downloads"))); err != nil {
+			t.Fatal(err)
+		}
+		self, _ := state.Device(state.DeviceID())
+		group.Devices = append(group.Devices, self)
+		devices = append(devices, newDevice(t, state, nets...))
 	}
-	for _, d := range devs {
-		if err := d.st.JoinGroup(g, members); err != nil {
+	for _, d := range devices {
+		if err := d.state.JoinGroup(group); err != nil {
 			t.Fatal(err)
 		}
-		h, err := store.Open(t.TempDir()+"/h.db", []byte("k"))
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { h.Close() })
-		d.h = h
+		d.key = group.Key
+	}
+	return devices
+}
+
+func newDevice(t *testing.T, state *config.State, nets ...*network) device {
+	t.Helper()
+	history, err := store.Open(filepath.Join(state.Dir, "clips.db"), make([]byte, crypto.KeySize))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { history.Close() })
+	connect := func(key crypto.GroupKey) (ts []transport.Transport) {
 		for _, n := range nets {
-			d.eps = append(d.eps, n.Join(d.name, fmt.Sprintf("net%d", len(d.eps))))
+			ts = append(ts, &node{n, key.Room(), transport.NewQueue()})
 		}
-		w := watcher.New(d.cb, 5*time.Millisecond, watcher.Filter{Images: true}, quiet())
-		d.e = New(Options{
-			State: d.st, Watcher: w, History: h, Log: quiet(), ChunkSize: 1024,
-			StallAfter: 100 * time.Millisecond,
-			Transports: func(*crypto.GroupKey) []transport.Transport {
-				ts := make([]transport.Transport, len(d.eps))
-				for i, ep := range d.eps {
-					ts[i] = ep
-				}
-				return ts
-			},
-		})
-		go d.e.Run(ctx)
+		return ts
 	}
-	// Let watchers take their start-up snapshot and transports come up.
-	time.Sleep(50 * time.Millisecond)
-	return devs
+	d := device{cb: &memory{}}
+	d.Engine = New(state, d.cb, history, connect, slog.New(slog.DiscardHandler))
+	d.pollEvery = 5 * time.Millisecond
+	d.stallAfter = 100 * time.Millisecond
+	return d
 }
 
-func eventually(t *testing.T, timeout time.Duration, what string, f func() bool) {
+// run starts devices and waits until they are connected to every network.
+func run(t *testing.T, devices []device, nets ...*network) {
 	t.Helper()
-	deadline := time.Now().Add(timeout)
-	for time.Now().Before(deadline) {
-		if f() {
-			return
-		}
-		time.Sleep(10 * time.Millisecond)
+	ctx, cancel := context.WithCancel(context.Background())
+	var running sync.WaitGroup
+	for _, d := range devices {
+		running.Go(func() { d.Run(ctx) })
 	}
-	t.Fatalf("timed out waiting for %s", what)
-}
-
-func allHave(devs []*device, text string) func() bool {
-	return func() bool {
-		for _, d := range devs {
-			if d.cb.Text() != text {
+	t.Cleanup(func() { cancel(); running.Wait() })
+	eventually(t, "connections", func() bool {
+		for _, n := range nets {
+			n.mu.Lock()
+			connected := len(n.nodes)
+			n.mu.Unlock()
+			if connected < len(devices) {
 				return false
 			}
 		}
 		return true
-	}
+	})
 }
 
-func historyLen(d *device) int {
-	l, _ := d.h.List(0, "")
-	return len(l)
-}
-
-func TestThreeDevicesSyncWithoutEchoLoops(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	devs := newGroup(t, ctx, 3, memnet.New(memnet.Chaos{}, 1))
-	a, b := devs[0], devs[1]
-
-	a.cb.SetText("hello from a")
-	eventually(t, 2*time.Second, "all devices to get a's clip", allHave(devs, "hello from a"))
-
-	b.cb.SetText("reply from b")
-	eventually(t, 2*time.Second, "all devices to get b's clip", allHave(devs, "reply from b"))
-
-	// With an echo loop, devices would keep re-sending and history would
-	// grow without bound. Give it time to misbehave, then check.
-	time.Sleep(200 * time.Millisecond)
-	for _, d := range devs {
-		if n := historyLen(d); n != 2 {
-			t.Errorf("device %s has %d history entries, want 2", d.name, n)
+func eventually(t *testing.T, what string, done func() bool) {
+	t.Helper()
+	for deadline := time.Now().Add(20 * time.Second); !done(); time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for", what)
 		}
 	}
 }
 
-func TestMultipathDedupe(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	lan, relay := memnet.New(memnet.Chaos{}, 1), memnet.New(memnet.Chaos{MaxDelay: 20 * time.Millisecond}, 2)
-	devs := newGroup(t, ctx, 2, lan, relay)
-	a, b := devs[0], devs[1]
-	before := b.cb.ChangeCount()
-
-	a.cb.SetText("sent twice")
-	eventually(t, 2*time.Second, "b to receive", allHave(devs, "sent twice"))
-	time.Sleep(100 * time.Millisecond) // let the second copy arrive
-
-	if n := b.cb.ChangeCount() - before; n != 1 {
-		t.Fatalf("b's clipboard was written %d times, want 1", n)
+func (d device) clips(t *testing.T) []store.Clip {
+	t.Helper()
+	clips, err := d.history.List(1000, "")
+	if err != nil {
+		t.Fatal(err)
 	}
-	if n := historyLen(b); n != 1 {
-		t.Fatalf("b has %d history entries, want 1", n)
+	return clips
+}
+
+func everyoneHas(devices []device, want string) func() bool {
+	return func() bool {
+		return !slices.ContainsFunc(devices, func(d device) bool { return d.cb.text() != want })
+	}
+}
+
+// receive hands a device the messages another one would send for a clip.
+func (d device) receive(from device, typ string, clock int64, data []byte) {
+	clip := protocol.Clip{ID: rand.Text(), Origin: from.state.DeviceID(), Clock: clock, Type: typ, Size: int64(len(data)), Sent: 1}
+	d.receiveAll(from.seal(&outgoing{clip: clip, data: data}))
+}
+
+func (d device) receiveAll(msgs []*protocol.Message) {
+	for _, m := range msgs {
+		d.handle(transport.Incoming{Msg: m, Reply: func(*protocol.Message) {}})
+	}
+}
+
+func TestSyncOverTwoNetworks(t *testing.T) {
+	lan, relay := newNetwork("lan"), newNetwork("relay")
+	relay.maxDelay = 20 * time.Millisecond
+	devices := newGroup(t, []string{"a", "b", "c"}, lan, relay)
+	devices[0].cb.copyText("from before the start")
+	run(t, devices, lan, relay)
+	time.Sleep(50 * time.Millisecond) // for the first look at the clipboard
+
+	devices[0].cb.copyText("hello from a")
+	eventually(t, "a's clip", everyoneHas(devices, "hello from a"))
+	devices[1].cb.copyText("reply from b")
+	eventually(t, "b's clip", everyoneHas(devices, "reply from b"))
+
+	time.Sleep(100 * time.Millisecond) // for duplicates and echoes
+	for i, d := range devices {
+		if n := len(d.clips(t)); n != 2 {
+			t.Errorf("device %d has %d clips in its history, want 2", i, n)
+		}
+	}
+	if n := devices[2].cb.writes; n != 2 {
+		t.Errorf("c's clipboard was written %d times, want 2", n)
 	}
 }
 
 func TestConcurrentCopiesConverge(t *testing.T) {
-	for seed := range uint64(5) {
-		t.Run(fmt.Sprint(seed), func(t *testing.T) {
-			ctx, cancel := context.WithCancel(context.Background())
-			defer cancel()
-			net := memnet.New(memnet.Chaos{MaxDelay: 40 * time.Millisecond}, seed)
-			devs := newGroup(t, ctx, 3, net)
-			// Everyone copies at once; messages cross and arrive reordered.
-			for _, d := range devs {
-				d.cb.SetText("copy from " + d.name)
+	for i := range 5 {
+		t.Run(fmt.Sprint(i), func(t *testing.T) {
+			t.Parallel()
+			net := newNetwork("net")
+			net.maxDelay = 40 * time.Millisecond
+			devices := newGroup(t, []string{"a", "b", "c"}, net)
+			run(t, devices, net)
+			time.Sleep(50 * time.Millisecond)
+			for i, d := range devices {
+				d.cb.copyText(fmt.Sprint("copy ", i))
 			}
-			defer func() {
-				if t.Failed() {
-					for _, d := range devs {
-						l, _ := d.h.List(0, "")
-						var hs []string
-						for _, c := range l {
-							hs = append(hs, fmt.Sprintf("%s@%d/%s", c.Data, c.Clock, c.Origin))
-						}
-						t.Logf("%s: clipboard=%q latest=%v history=%v", d.name, d.cb.Text(), d.e.Latest(), hs)
-					}
-				}
-			}()
-			eventually(t, 3*time.Second, "devices to converge", func() bool {
-				first := devs[0].cb.Text()
-				for _, d := range devs {
-					if d.cb.Text() != first || historyLen(d) != 3 {
-						return false
-					}
-				}
-				return true
+			eventually(t, "everyone to have everything", func() bool {
+				return !slices.ContainsFunc(devices, func(d device) bool { return len(d.clips(t)) != 3 })
 			})
-			// The winner is the highest (clock, device ID) stamp, identical
-			// everywhere.
-			want := devs[0].e.Latest()
-			for _, d := range devs {
-				if d.e.Latest() != want {
-					t.Fatalf("device %s latest %v, want %v", d.name, d.e.Latest(), want)
-				}
-			}
+			// The history is in clip order.
+			winner := string(devices[0].clips(t)[0].Data)
+			eventually(t, "the clipboards to converge", everyoneHas(devices, winner))
 		})
 	}
 }
 
-func TestLargeImageSurvivesChunkLoss(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	// 30% of chunks are lost; the receiver must notice and re-request them.
-	net := memnet.New(memnet.Chaos{DropRate: 0.3, DropChunks: true, MaxDelay: 5 * time.Millisecond}, 7)
-	devs := newGroup(t, ctx, 2, net)
-	a, b := devs[0], devs[1]
-
-	img := make([]byte, 60<<10) // 60 chunks of 1 KiB
-	r := rand.New(rand.NewPCG(1, 2))
-	for i := range img {
-		img[i] = byte(r.IntN(256))
+func TestImageSurvivesChunkLoss(t *testing.T) {
+	net := newNetwork("net")
+	net.loss = 0.3
+	devices := newGroup(t, []string{"a", "b"}, net)
+	run(t, devices, net)
+	image := make([]byte, 20*protocol.ChunkSize+1)
+	_, _ = rand.Read(image)
+	if _, err := devices[0].Send(protocol.Image, image); err != nil {
+		t.Fatal(err)
 	}
-	_ = a.cb.Write(clipboard.Content{Type: clipboard.Image, Data: img})
-
-	eventually(t, 5*time.Second, "b to reassemble the image", func() bool {
-		c, _ := b.cb.Read()
-		return c.Type == clipboard.Image && bytes.Equal(c.Data, img)
+	eventually(t, "the image", func() bool {
+		c, _ := devices[1].cb.Read()
+		return c.Type == protocol.Image && bytes.Equal(c.Data, image)
 	})
-	if _, lost := net.Stats(); lost == 0 {
-		t.Fatal("chaos did not drop anything; test is not exercising recovery")
+}
+
+func TestRemoveDevice(t *testing.T) {
+	net := newNetwork("net")
+	devices := newGroup(t, []string{"a", "b", "c"}, net)
+	run(t, devices, net)
+	a, b, c := devices[0], devices[1], devices[2]
+
+	offline := errors.New("offline")
+	if err := a.RemoveDevice(c.state.DeviceID(), func([]*protocol.Message) error { return offline }); !errors.Is(err, offline) || a.state.Group().Epoch != 1 {
+		t.Fatalf("switched keys without telling anyone: %v", err)
+	}
+	if err := a.RemoveDevice(a.state.DeviceID(), nil); err == nil {
+		t.Fatal("removed itself")
+	}
+	if err := a.RemoveDevice(c.state.DeviceID(), func(msgs []*protocol.Message) error {
+		if len(msgs) != 1 {
+			t.Errorf("%d devices get the new key, want 1", len(msgs))
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	inNewRoom := func(d device) bool {
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		return d.key.Room() == a.state.Group().Key.Room()
+	}
+	eventually(t, "a and b to change keys", func() bool { return inNewRoom(a) && inNewRoom(b) })
+	if g := b.state.Group(); g.Epoch != 2 || len(g.Devices) != 2 {
+		t.Errorf("b's group: %+v", g)
+	}
+	if c.state.Group().Epoch != 1 {
+		t.Error("c got the new key")
+	}
+	eventually(t, "b to get a clip under the new key", func() bool {
+		_, _ = a.Send(protocol.Text, []byte("without c"))
+		return b.cb.text() == "without c"
+	})
+	if c.cb.text() != "" {
+		t.Error("c read a clip from after its removal")
 	}
 }
 
-func TestTextNotBlockedByImage(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	devs := newGroup(t, ctx, 2, memnet.New(memnet.Chaos{}, 3))
-	a, b := devs[0], devs[1]
-	_, err := a.e.Publish(ctx, clipboard.Content{Type: clipboard.Image, Data: make([]byte, 500<<10)})
+func TestRekeyIsCheckedAgainstTheGroup(t *testing.T) {
+	devices := newGroup(t, []string{"a", "b"})
+	a, b := devices[0], devices[1]
+	rekey := func(sender device, epoch int) {
+		payload := fmt.Appendf(nil, `{"key":"%s","epoch":%d,"devices":[]}`, "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", epoch)
+		box, err := crypto.SealTo(sender.state.Identity, b.state.Identity.PublicKey().Bytes(), payload, rekeyContext)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b.receiveAll([]*protocol.Message{{Rekey: box}})
+	}
+	rekey(newGroup(t, []string{"stranger"})[0], 2)
+	rekey(a, 1)
+	if !bytes.Equal(b.state.Group().Key, a.state.Group().Key) {
+		t.Fatal("accepted a key from a stranger or an old epoch")
+	}
+	rekey(a, 2)
+	if b.state.Group().Epoch != 2 {
+		t.Fatal("rejected a genuine key")
+	}
+}
+
+func TestRoster(t *testing.T) {
+	devices := newGroup(t, []string{"a", "b"})
+	a, b := devices[0], devices[1]
+	net := newNetwork("net")
+	peer := &node{net, "", transport.NewQueue()}
+	net.nodes[peer] = true
+	a.transports = []transport.Transport{&node{net, "", nil}}
+	if _, err := a.state.AddDevices(config.Device{ID: "new", Name: "phone", Added: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	a.AnnounceDevices()
+	b.receiveAll([]*protocol.Message{peer.queue.Next(t.Context())})
+	if d, ok := b.state.Device("new"); !ok || d.Name != "phone" {
+		t.Fatal("b didn't learn about the new device")
+	}
+}
+
+func TestResendsUntilTheRelayHasIt(t *testing.T) {
+	d := newGroup(t, []string{"a"})[0]
+	var replies []*protocol.Message
+	reply := func(m *protocol.Message) { replies = append(replies, m) }
+	first, err := d.Send(protocol.Image, make([]byte, protocol.ChunkSize+1))
 	if err != nil {
 		t.Fatal(err)
 	}
-	a.cb.SetText("urgent")
-	eventually(t, 2*time.Second, "text clip", func() bool { return b.cb.Text() == "urgent" })
+	second, _ := d.Send(protocol.Text, []byte("hi"))
+
+	d.handle(transport.Incoming{Msg: &protocol.Message{Ack: second}, Reply: reply})
+	d.handle(transport.Incoming{Msg: &protocol.Message{Ready: true}, Reply: reply})
+	if len(replies) != 2 || replies[0].Clip.ID != first || replies[1].Chunk.Index != 1 {
+		t.Fatalf("resent %d messages", len(replies))
+	}
+	replies = nil
+	d.handle(transport.Incoming{Msg: &protocol.Message{Need: &protocol.Need{ID: first, Indexes: []int{0, 1, 2, -1}}}, Reply: reply})
+	if len(replies) != 1 || replies[0].Chunk.Index != 1 {
+		t.Fatalf("answered with %d messages", len(replies))
+	}
 }
 
-func TestRemovedDeviceCannotDecrypt(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	devs := newGroup(t, ctx, 3, memnet.New(memnet.Chaos{}, 4))
-	a, b, c := devs[0], devs[1], devs[2]
+func TestForgedClipsChangeNothing(t *testing.T) {
+	devices := newGroup(t, []string{"a", "b"})
+	stranger := newGroup(t, []string{"stranger"})[0]
+	b := devices[1]
+	b.receive(stranger, protocol.Text, 1<<60, []byte("forged"))
+	if b.cb.text() != "" || b.clock != 0 || len(b.clips(t)) != 0 {
+		t.Fatal("a forged clip had an effect")
+	}
+}
 
-	ng, keep, msgs, err := a.e.Rekeys(c.st.DeviceID())
+func TestOlderClipsGoToHistoryOnly(t *testing.T) {
+	devices := newGroup(t, []string{"a", "b"})
+	a, b := devices[0], devices[1]
+	b.receive(a, protocol.Text, 5, []byte("five"))
+	b.receive(a, protocol.Text, 3, []byte("three"))
+	if b.cb.text() != "five" || len(b.clips(t)) != 2 {
+		t.Fatalf("clipboard %q, %d clips", b.cb.text(), len(b.clips(t)))
+	}
+	// The same after a restart.
+	b2 := newDevice(t, b.state)
+	b2.key = b.key
+	b2.receive(a, protocol.Text, 4, []byte("four"))
+	if b2.cb.text() != "" || len(b2.clips(t)) != 3 {
+		t.Fatalf("clipboard %q, %d clips", b2.cb.text(), len(b2.clips(t)))
+	}
+	b2.receive(a, protocol.Text, 6, []byte("six"))
+	if b2.cb.text() != "six" {
+		t.Fatalf("clipboard %q", b2.cb.text())
+	}
+}
+
+func TestFilesAreSavedOnceWhateverTheirAge(t *testing.T) {
+	devices := newGroup(t, []string{"a", "b"})
+	a, b := devices[0], devices[1]
+	b.receive(a, protocol.Text, 5, []byte("newer"))
+	clip := protocol.Clip{ID: "file", Origin: a.state.DeviceID(), Clock: 3, Type: protocol.File, Size: 9, Sent: time.Now().UnixMilli()}
+	msgs := a.seal(&outgoing{clip: clip, data: []byte("n.txt\x00abc")})
+	b.receiveAll(msgs)
+	b.housekeep()
+	b.receiveAll(msgs) // the relay came back hours later
+	files, _ := os.ReadDir(b.state.Settings().DownloadDir)
+	if len(files) != 1 || files[0].Name() != "n.txt" {
+		t.Fatalf("saved %v", files)
+	}
+	if b.cb.text() != "newer" {
+		t.Fatal("a file went to the clipboard")
+	}
+}
+
+func TestUnseenCopyBeatsIncomingClip(t *testing.T) {
+	devices := newGroup(t, []string{"a", "b"})
+	a, b := devices[0], devices[1]
+	b.cb.copyText("just copied")
+	b.receive(a, protocol.Text, 1, []byte("incoming"))
+	if b.cb.text() != "just copied" {
+		t.Fatal("the user's copy was overwritten")
+	}
+	if clips := b.clips(t); len(clips) != 2 || string(clips[0].Data) != "just copied" {
+		t.Fatal("the user's copy wasn't sent as the newer clip")
+	}
+}
+
+func TestIncompleteClipsAreGivenUp(t *testing.T) {
+	devices := newGroup(t, []string{"a", "b"}, newNetwork("net"))
+	a, b := devices[0], devices[1]
+	b.transports = b.connect(b.key)
+	clip := protocol.Clip{ID: "big", Origin: a.state.DeviceID(), Clock: 1, Type: protocol.Text, Size: protocol.ChunkSize + 1, Sent: 1}
+	msgs := a.seal(&outgoing{clip: clip, data: bytes.Repeat([]byte("x"), protocol.ChunkSize+1)})
+	b.receiveAll(msgs[:1])
+	b.partials["big"].arrived = time.Now().Add(-giveUpAfter - time.Second)
+	b.requestMissing()
+	if len(b.partials) != 0 {
+		t.Fatal("still waiting")
+	}
+	b.receiveAll(msgs)
+	if len(b.cb.text()) != protocol.ChunkSize+1 {
+		t.Fatal("cannot start over")
+	}
+}
+
+func TestPauseAndFilter(t *testing.T) {
+	d := newGroup(t, []string{"a"})[0]
+	d.cb.copyText("ghp_" + "abcdefghijklmnopqrstuvwxyz0123456789")
+	d.sendCopied()
+	if d.Status().Skipped != 1 {
+		t.Error("a token wasn't held back")
+	}
+	d.Pause(true)
+	d.cb.copyText("private")
+	d.sendCopied()
+	d.Pause(false)
+	d.sendCopied()
+	if len(d.clips(t)) != 0 {
+		t.Error("sent something it shouldn't have")
+	}
+	d.cb.copyText("public")
+	d.sendCopied()
+	if len(d.clips(t)) != 1 {
+		t.Error("didn't resume")
+	}
+}
+
+func TestCopyFromHistory(t *testing.T) {
+	d := newGroup(t, []string{"a"})[0]
+	id, err := d.Send(protocol.Text, []byte("old"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(msgs) != 1 || msgs[0].Rekey.To != b.st.DeviceID() {
-		t.Fatalf("expected one rekey for b, got %d", len(msgs))
-	}
-	for _, m := range msgs {
-		a.e.SendNow(ctx, m)
-	}
-	eventually(t, 2*time.Second, "b to rotate", func() bool { return b.st.Group().Epoch == 2 })
-	if err := a.e.CommitRekey(ng, keep); err != nil {
+	d.cb.copyText("new")
+	if err := d.Copy(id[:8]); err != nil {
 		t.Fatal(err)
 	}
-	if c.st.Group().Epoch != 1 {
-		t.Fatal("removed device received the new key")
-	}
-	if len(b.st.Devices()) != 2 {
-		t.Fatalf("b should know 2 devices, has %d", len(b.st.Devices()))
-	}
-	time.Sleep(50 * time.Millisecond)
-
-	a.cb.SetText("after removal")
-	eventually(t, 2*time.Second, "b to receive", func() bool { return b.cb.Text() == "after removal" })
-	time.Sleep(100 * time.Millisecond)
-	if c.cb.Text() == "after removal" {
-		t.Fatal("removed device decrypted a clip sent after rotation")
+	d.sendCopied()
+	if d.cb.text() != "old" || len(d.clips(t)) != 2 {
+		t.Fatalf("clipboard %q, %d clips", d.cb.text(), len(d.clips(t)))
 	}
 }
 
-func TestFileClipSavedSafely(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	devs := newGroup(t, ctx, 2, memnet.New(memnet.Chaos{}, 5))
-	a, b := devs[0], devs[1]
-	ev, cancelSub := b.e.Subscribe()
-	defer cancelSub()
-	if _, err := a.e.Publish(ctx, clipboard.Content{Type: clipboard.File, Name: "../../etc/evil.txt", Data: []byte("payload")}); err != nil {
-		t.Fatal(err)
-	}
-	deadline := time.After(2 * time.Second)
-	for {
-		select {
-		case e := <-ev:
-			if e.Note != "" {
-				want := filepath.Join(b.st.Settings().DownloadDir, "evil.txt")
-				if e.Note != "saved file to "+want {
-					t.Fatalf("got %q, want file saved inside download dir as %s", e.Note, want)
-				}
-				return
-			}
-		case <-deadline:
-			t.Fatal("file not received")
+func TestSendLimits(t *testing.T) {
+	d := newGroup(t, []string{"a"})[0]
+	for _, size := range []int{0, protocol.MaxClipSize + 1} {
+		if _, err := d.Send(protocol.Text, make([]byte, size)); err == nil {
+			t.Errorf("sent %d bytes", size)
 		}
 	}
 }

@@ -1,45 +1,22 @@
-.PHONY: help up down restart status logs demo all build web test test-go test-web vectors dev-relay clean
+.PHONY: help up down restart status logs demo build web test clean
 
-help:
-	@scripts/clipsync help
-	@echo
-	@echo "Also: make all (build everything), make test, make clean"
-
-up down restart status demo:
+help up down restart status demo:
 	@scripts/clipsync $@
 
 # make logs, or make logs s=relay|daemon|tray
 logs:
 	@scripts/clipsync logs $(s)
 
-all: web build
-
 build:
-	go build -o bin/clipsyncd ./cmd/clipsyncd
-	go build -o bin/relay ./cmd/relay
-	go build -o bin/clipsync-tray ./cmd/clipsync-tray
+	go build -o bin/ ./cmd/...
 
 web:
 	cd web && pnpm install --frozen-lockfile && pnpm build
 
-test: test-go test-web
-
-test-go:
+test:
 	go vet ./...
 	go test -race ./...
-
-# Cross-language crypto check: Go writes vectors, JS verifies them and
-# writes its own, Go verifies those.
-test-web:
-	cd web && pnpm test
-	go test ./internal/crypto -run JSVectors
-
-vectors:
-	go test ./internal/crypto -run Vectors -update
-	cd web && pnpm test
-
-dev-relay: web
-	go run ./cmd/relay -web web/out
+	cd web && pnpm install --frozen-lockfile && pnpm test && pnpm build
 
 clean:
-	rm -rf bin dist web/out web/.next
+	rm -rf bin web/dist

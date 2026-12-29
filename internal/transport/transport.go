@@ -1,107 +1,89 @@
-// Package transport defines how the sync engine talks to other devices. Each
-// transport (relay, LAN) delivers protocol messages; the engine sends every
-// message on all of them and dedupes on receipt.
+// Package transport defines the paths between devices. The engine sends every
+// message on all of them and ignores the duplicates it receives.
 package transport
 
 import (
 	"context"
-	"errors"
-	"sync/atomic"
+	"slices"
+	"sync"
 
 	"github.com/meetmehta0685/Clipboard-Sync/internal/protocol"
 )
 
-// Incoming is a message received from a peer.
+// Incoming is a received message.
 type Incoming struct {
-	Msg *protocol.Message
-	Via string // transport name, for metrics and logs
-	// Reply sends a message back along the same path (one LAN peer, or the
-	// relay). Used to answer chunk requests.
-	Reply func(*protocol.Message)
+	Msg   *protocol.Message
+	Via   string                  // name of the transport
+	Reply func(*protocol.Message) // sends back the way it came, like Send
 }
 
-// Transport is one delivery path.
+// Transport is one path to other devices.
 type Transport interface {
 	Name() string
-	// Run connects and keeps the transport alive until ctx is cancelled,
-	// delivering received messages to inbox.
+	// Run keeps the transport connected, delivering what it receives to
+	// inbox, until ctx ends.
 	Run(ctx context.Context, inbox chan<- Incoming) error
-	// Send queues a message for every peer reachable on this path. It must
-	// not block for long; when disconnected it drops the message.
-	Send(ctx context.Context, m *protocol.Message)
-	// Connected reports whether at least one peer is reachable.
+	// Send queues a message for every peer connected right now. It never
+	// blocks.
+	Send(*protocol.Message)
+	// Connected reports whether there is any such peer.
 	Connected() bool
 }
 
-// Queue is a two-lane outbound queue: control and clip headers go ahead of
-// bulk chunk data, so a text clip is never stuck behind a 10 MB screenshot.
+// Queue holds one connection's outgoing messages. Everything goes ahead of
+// chunks, so a line of text never waits behind a large image.
 type Queue struct {
-	high chan *protocol.Message
-	low  chan *protocol.Message
-	open atomic.Bool
+	mu     sync.Mutex
+	urgent []*protocol.Message
+	chunks []*protocol.Message
+	wake   chan struct{}
 }
 
-// NewQueue creates a queue. Chunk pushes block when the low lane is full,
-// which gives the sender backpressure.
-func NewQueue() *Queue {
-	return &Queue{high: make(chan *protocol.Message, 256), low: make(chan *protocol.Message, 16)}
-}
+// NewQueue returns an empty queue.
+func NewQueue() *Queue { return &Queue{wake: make(chan struct{}, 1)} }
 
-// SetOpen marks whether the connection behind the queue is up. Messages
-// pushed while closed are dropped.
-func (q *Queue) SetOpen(v bool) {
-	q.open.Store(v)
-	if !v {
-		q.drain()
-	}
-}
-
-func (q *Queue) drain() {
-	for {
-		select {
-		case <-q.high:
-		case <-q.low:
-		default:
-			return
-		}
-	}
-}
-
-// Push enqueues m. High-priority messages are dropped if the lane is full
-// (the relay replay recovers them); chunks block until there is room.
-func (q *Queue) Push(ctx context.Context, m *protocol.Message) {
-	if !q.open.Load() {
-		return
-	}
-	if m.Priority() {
-		select {
-		case q.high <- m:
-		default:
-		}
-		return
+// Push adds a message. A chunk that is already waiting isn't added again, so
+// impatient peers can't pile up duplicates on a slow connection.
+func (q *Queue) Push(m *protocol.Message) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if c := m.Chunk; c == nil {
+		q.urgent = append(q.urgent, m)
+	} else if !slices.ContainsFunc(q.chunks, func(m *protocol.Message) bool {
+		return m.Chunk.ID == c.ID && m.Chunk.Index == c.Index
+	}) {
+		q.chunks = append(q.chunks, m)
 	}
 	select {
-	case q.low <- m:
-	case <-ctx.Done():
-	}
-}
-
-// ErrClosed is returned by Next when ctx ends.
-var ErrClosed = errors.New("transport: queue closed")
-
-// Next returns the next message, always preferring the high lane.
-func (q *Queue) Next(ctx context.Context) (*protocol.Message, error) {
-	select {
-	case m := <-q.high:
-		return m, nil
+	case q.wake <- struct{}{}:
 	default:
 	}
-	select {
-	case m := <-q.high:
-		return m, nil
-	case m := <-q.low:
-		return m, nil
-	case <-ctx.Done():
-		return nil, ErrClosed
+}
+
+// Next waits for the next message. It returns nil once ctx ends.
+func (q *Queue) Next(ctx context.Context) *protocol.Message {
+	for {
+		if m := q.pop(); m != nil {
+			return m
+		}
+		select {
+		case <-q.wake:
+		case <-ctx.Done():
+			return nil
+		}
 	}
+}
+
+func (q *Queue) pop() (m *protocol.Message) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	lane := &q.urgent
+	if len(*lane) == 0 {
+		lane = &q.chunks
+	}
+	if len(*lane) > 0 {
+		m, (*lane)[0] = (*lane)[0], nil // let it be collected
+		*lane = (*lane)[1:]
+	}
+	return m
 }

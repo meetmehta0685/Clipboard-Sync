@@ -1,6 +1,5 @@
-// Package keystore stores secrets (identity key, group key, history key) in
-// the OS keychain, falling back to a 0600 file where no keychain exists
-// (headless Linux, CI).
+// Package keystore keeps a profile's secrets in the OS keychain, or in a file
+// only the user can read where there is no keychain (headless Linux, CI).
 package keystore
 
 import (
@@ -9,28 +8,38 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
-	"sync"
 
 	"github.com/zalando/go-keyring"
 )
 
 // ErrNotFound is returned for a missing secret.
-var ErrNotFound = errors.New("keystore: not found")
+var ErrNotFound = errors.New("secret not found")
 
-// Store is a tiny secret store.
+// Store holds secrets by name.
 type Store interface {
 	Get(name string) ([]byte, error)
 	Set(name string, value []byte) error
-	Delete(name string) error
 }
 
-// Keyring uses macOS Keychain, Windows Credential Manager or the Secret
-// Service on Linux. Each profile gets its own service name so several
-// daemons can run on one machine during development.
-type Keyring struct{ Service string }
+// Open returns the store for the profile in dir. A profile that has a secrets
+// file keeps using it, so a keychain that comes and goes can't split the
+// profile's secrets between two places.
+func Open(dir string, forceFile bool) Store {
+	f := File(filepath.Join(dir, "secrets.json"))
+	if _, err := os.Stat(string(f)); err == nil || forceFile {
+		return f
+	}
+	k := keychain{dir}
+	if _, err := k.Get("probe"); err != nil && !errors.Is(err, ErrNotFound) {
+		return f
+	}
+	return k
+}
 
-func (k Keyring) Get(name string) ([]byte, error) {
-	s, err := keyring.Get(k.Service, name)
+type keychain struct{ dir string }
+
+func (k keychain) Get(name string) ([]byte, error) {
+	s, err := keyring.Get("clipsync", filepath.Join(k.dir, name))
 	if errors.Is(err, keyring.ErrNotFound) {
 		return nil, ErrNotFound
 	}
@@ -40,126 +49,50 @@ func (k Keyring) Get(name string) ([]byte, error) {
 	return base64.StdEncoding.DecodeString(s)
 }
 
-func (k Keyring) Set(name string, v []byte) error {
-	return keyring.Set(k.Service, name, base64.StdEncoding.EncodeToString(v))
+func (k keychain) Set(name string, value []byte) error {
+	return keyring.Set("clipsync", filepath.Join(k.dir, name), base64.StdEncoding.EncodeToString(value))
 }
 
-func (k Keyring) Delete(name string) error {
-	err := keyring.Delete(k.Service, name)
-	if errors.Is(err, keyring.ErrNotFound) {
-		return nil
-	}
-	return err
-}
+// File is the path of a JSON file of secrets.
+type File string
 
-// File keeps secrets in a JSON file readable only by the current user.
-type File struct {
-	Path string
-	mu   sync.Mutex
-}
-
-func (f *File) load() (map[string][]byte, error) {
-	m := map[string][]byte{}
-	b, err := os.ReadFile(f.Path)
+func (f File) load() (map[string][]byte, error) {
+	secrets := map[string][]byte{}
+	b, err := os.ReadFile(string(f))
 	if errors.Is(err, os.ErrNotExist) {
-		return m, nil
+		return secrets, nil
 	}
 	if err != nil {
 		return nil, err
 	}
-	return m, json.Unmarshal(b, &m)
+	return secrets, json.Unmarshal(b, &secrets)
 }
 
-func (f *File) save(m map[string][]byte) error {
-	b, err := json.Marshal(m)
+func (f File) Get(name string) ([]byte, error) {
+	secrets, err := f.load()
+	if err != nil {
+		return nil, err
+	}
+	v, ok := secrets[name]
+	if !ok {
+		return nil, ErrNotFound
+	}
+	return v, nil
+}
+
+func (f File) Set(name string, value []byte) error {
+	secrets, err := f.load()
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(f.Path), 0o700); err != nil {
+	secrets[name] = value
+	b, err := json.Marshal(secrets)
+	if err != nil {
 		return err
 	}
-	tmp := f.Path + ".tmp"
+	tmp := string(f) + ".tmp"
 	if err := os.WriteFile(tmp, b, 0o600); err != nil {
 		return err
 	}
-	return os.Rename(tmp, f.Path)
-}
-
-func (f *File) Get(name string) ([]byte, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	m, err := f.load()
-	if err != nil {
-		return nil, err
-	}
-	v, ok := m[name]
-	if !ok {
-		return nil, ErrNotFound
-	}
-	return v, nil
-}
-
-func (f *File) Set(name string, v []byte) error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	m, err := f.load()
-	if err != nil {
-		return err
-	}
-	m[name] = v
-	return f.save(m)
-}
-
-func (f *File) Delete(name string) error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	m, err := f.load()
-	if err != nil {
-		return err
-	}
-	delete(m, name)
-	return f.save(m)
-}
-
-// Memory is an in-memory store for tests.
-type Memory struct {
-	mu sync.Mutex
-	m  map[string][]byte
-}
-
-func (s *Memory) Get(name string) ([]byte, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	v, ok := s.m[name]
-	if !ok {
-		return nil, ErrNotFound
-	}
-	return v, nil
-}
-
-func (s *Memory) Set(name string, v []byte) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.m == nil {
-		s.m = map[string][]byte{}
-	}
-	s.m[name] = append([]byte(nil), v...)
-	return nil
-}
-
-func (s *Memory) Delete(name string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	delete(s.m, name)
-	return nil
-}
-
-// Open returns the OS keychain if it works, otherwise a file store at
-// fallbackPath.
-func Open(service, fallbackPath string) Store {
-	k := Keyring{Service: service}
-	if _, err := k.Get("__probe__"); err == nil || errors.Is(err, ErrNotFound) {
-		return k
-	}
-	return &File{Path: fallbackPath}
+	return os.Rename(tmp, string(f))
 }

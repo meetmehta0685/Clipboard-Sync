@@ -1,216 +1,169 @@
 // Package pairing adds a device to a group.
 //
-//	Existing device (inviter)                     New device (joiner)
-//	shows QR: {relay, device id, public key, one-time code}
-//	                                   ◀── scans QR / pastes link
-//	both join relay room "pair-" + HKDF(code)
-//	                 ◀── PairHello{id, name, pub, HMAC(code, ...)}
-//	verify HMAC: the joiner really saw the QR
-//	PairWelcome{SealTo(joiner pub, group key + devices), HMAC(code, ...)} ──▶
-//	                                            verify HMAC and inviter key
+// A member shows a link, usually as a QR code, with its public key and a
+// one-time code. The new device scans it and both meet in a relay room named
+// after the code. There the new device introduces itself, encrypted with the
+// code, and gets back the group, sealed to its public key.
 //
-// The code never touches the relay (only a hash of it names the room), so a
-// malicious relay can neither join as the new device nor forge the welcome.
+// The relay never sees the code, so it can't pose as either side.
 package pairing
 
 import (
+	"bytes"
 	"context"
-	"crypto/hmac"
+	"crypto/rand"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/meetmehta0685/Clipboard-Sync/internal/config"
 	"github.com/meetmehta0685/Clipboard-Sync/internal/crypto"
-	"github.com/meetmehta0685/Clipboard-Sync/internal/engine"
 	"github.com/meetmehta0685/Clipboard-Sync/internal/protocol"
 	"github.com/meetmehta0685/Clipboard-Sync/internal/transport/relay"
 )
 
-// Invite is what the QR code encodes.
-type Invite struct {
-	V      int    `json:"v"`
-	Relay  string `json:"r"` // relay WebSocket URL
-	Device string `json:"d"`
-	Name   string `json:"n"`
-	Pub    []byte `json:"k"`
-	Code   []byte `json:"c"`
+const codeSize = 16
+
+// invite is what the link says.
+type invite struct {
+	relay string
+	name  string // of the inviter
+	key   []byte // the inviter's public key
+	code  []byte
 }
 
-// Welcome is the plaintext sealed to the new device.
-type Welcome struct {
-	Key     []byte          `json:"key"`
-	Epoch   uint32          `json:"epoch"`
-	Devices []config.Device `json:"devices"`
-	Relay   string          `json:"relay"`
+// link puts the invite in the fragment of the relay's URL. The relay serves
+// the phone app there, and browsers don't send it the fragment.
+func (i invite) link() string {
+	enc := base64.RawURLEncoding.EncodeToString
+	return i.relay + "/#" + url.Values{"name": {i.name}, "key": {enc(i.key)}, "code": {enc(i.code)}}.Encode()
 }
 
-// WebBase turns a relay WebSocket URL into the HTTP base URL that serves the
-// PWA: wss://relay.example.com/ws → https://relay.example.com.
-func WebBase(relayURL string) string {
-	u, err := url.Parse(relayURL)
+func parseLink(link string) (invite, error) {
+	base, fragment, _ := strings.Cut(strings.TrimSpace(link), "/#")
+	v, err := url.ParseQuery(fragment)
+	i := invite{relay: base, name: v.Get("name")}
+	var errKey, errCode error
+	i.key, errKey = base64.RawURLEncoding.DecodeString(v.Get("key"))
+	i.code, errCode = base64.RawURLEncoding.DecodeString(v.Get("code"))
+	if errors.Join(err, errKey, errCode) != nil || len(i.key) != crypto.KeySize || len(i.code) != codeSize {
+		return invite{}, errors.New("that is not a complete pairing link")
+	}
+	return i, nil
+}
+
+func (i invite) joinKey() []byte { return crypto.Derive(i.code, "clipsync join", crypto.KeySize) }
+
+// welcomeContext ties the reply to this invite, so an earlier one can't be
+// replayed.
+func (i invite) welcomeContext() string { return "clipsync welcome " + hex.EncodeToString(i.code) }
+
+func (i invite) dial(ctx context.Context) (*relay.Conn, error) {
+	room := hex.EncodeToString(crypto.Derive(i.code, "clipsync pairing room", 16))
+	conn, err := relay.Dial(ctx, i.relay, &protocol.Hello{Room: room})
 	if err != nil {
-		return relayURL
+		return nil, fmt.Errorf("cannot reach the relay: %w", err)
 	}
-	switch u.Scheme {
-	case "wss":
-		u.Scheme = "https"
-	case "ws":
-		u.Scheme = "http"
-	}
-	u.Path = strings.TrimSuffix(u.Path, "/ws")
-	return strings.TrimSuffix(u.String(), "/")
+	return conn, nil
 }
 
-// Link encodes the invite as a URL that opens the PWA's pairing screen, so a
-// phone camera can scan it directly. The secret is in the fragment, which
-// browsers never send to the server.
-func (inv *Invite) Link() string {
-	b, _ := json.Marshal(inv)
-	return WebBase(inv.Relay) + "/pair#" + base64.RawURLEncoding.EncodeToString(b)
-}
-
-// ParseLink decodes a link produced by Link (or just its fragment).
-func ParseLink(s string) (*Invite, error) {
-	s = strings.TrimSpace(s)
-	if i := strings.LastIndexByte(s, '#'); i >= 0 {
-		s = s[i+1:]
+// Invite waits for one new device and adds it to this device's group. It
+// calls show with the link once the relay is ready for the other device.
+func Invite(ctx context.Context, state *config.State, show func(link string)) (config.Device, error) {
+	inv := invite{
+		relay: state.Settings().Relay,
+		name:  state.Settings().Name,
+		key:   state.Identity.PublicKey().Bytes(),
+		code:  make([]byte, codeSize),
 	}
-	b, err := base64.RawURLEncoding.DecodeString(s)
+	_, _ = rand.Read(inv.code) // never fails
+	if inv.relay == "" {
+		return config.Device{}, errors.New("pairing needs a relay; set one with `clipsyncd config relay <url>`")
+	}
+	conn, err := inv.dial(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("pairing: not a clipsync link: %w", err)
-	}
-	var inv Invite
-	if err := json.Unmarshal(b, &inv); err != nil {
-		return nil, fmt.Errorf("pairing: bad invite: %w", err)
-	}
-	if inv.V != 1 || len(inv.Code) < 16 || len(inv.Pub) != 32 || inv.Relay == "" {
-		return nil, errors.New("pairing: incomplete invite")
-	}
-	return &inv, nil
-}
-
-func helloMAC(code []byte, h *protocol.PairHello) []byte {
-	return crypto.PairMAC(code, "clipsync pair hello", []byte(h.Device), []byte(h.Name), []byte(h.Kind), h.Pub)
-}
-
-func welcomeMAC(code []byte, s *protocol.Sealed) []byte {
-	return crypto.PairMAC(code, "clipsync pair welcome", s.Ephemeral, s.Sender, s.Nonce, s.Payload)
-}
-
-// Host is an open invitation on the inviter's side.
-type Host struct {
-	Invite *Invite
-	st     *config.State
-	conn   *relay.Conn
-}
-
-// NewHost creates an invite and waits in the pairing room.
-func NewHost(ctx context.Context, st *config.State) (*Host, error) {
-	inv := &Invite{
-		V: 1, Relay: st.Settings().RelayURL, Device: st.DeviceID(), Name: st.Name(),
-		Pub: st.Identity().Public(), Code: crypto.RandomBytes(16),
-	}
-	conn, err := relay.Dial(ctx, inv.Relay, &protocol.Hello{V: protocol.Version, Room: crypto.PairRoom(inv.Code), Pair: true, Device: inv.Device})
-	if err != nil {
-		return nil, fmt.Errorf("pairing: connect to relay: %w", err)
-	}
-	return &Host{Invite: inv, st: st, conn: conn}, nil
-}
-
-// Wait blocks until a device joins (or ctx ends), adds it to the group and
-// sends it the group key.
-func (h *Host) Wait(ctx context.Context) (config.Device, error) {
-	defer h.conn.Close()
-	for {
-		m, err := h.conn.Recv(ctx)
-		if err != nil {
-			return config.Device{}, err
-		}
-		if m.Kind != protocol.KindPairHello || m.PairHello == nil {
-			continue
-		}
-		ph := m.PairHello
-		if !hmac.Equal(ph.MAC, helloMAC(h.Invite.Code, ph)) || len(ph.Pub) != 32 || ph.Device == "" {
-			continue // someone without the code; keep waiting
-		}
-		kind := ph.Kind
-		if kind != "phone" {
-			kind = "desktop"
-		}
-		dev := config.Device{ID: ph.Device, Name: ph.Name, Pub: ph.Pub, Kind: kind, Added: time.Now().UTC()}
-		if _, err := h.st.MergeDevices([]config.Device{dev}); err != nil {
-			return config.Device{}, err
-		}
-		g := h.st.Group()
-		w, _ := json.Marshal(Welcome{Key: g.Key[:], Epoch: g.Epoch, Devices: h.st.Devices(), Relay: h.Invite.Relay})
-		sealed, err := crypto.SealTo(h.st.Identity(), ph.Pub, w, engine.WelcomeInfo)
-		if err != nil {
-			return config.Device{}, err
-		}
-		reply := &protocol.Message{Kind: protocol.KindPairWelcome, PairWelcome: &protocol.PairWelcome{Sealed: sealed, MAC: welcomeMAC(h.Invite.Code, sealed)}}
-		if err := h.conn.Send(ctx, reply); err != nil {
-			return config.Device{}, err
-		}
-		return dev, nil
-	}
-}
-
-// Close abandons the invitation.
-func (h *Host) Close() error { return h.conn.Close() }
-
-// Join pairs this device using an invite link and replaces its group.
-func Join(ctx context.Context, st *config.State, link string, kind string) (*Invite, error) {
-	inv, err := ParseLink(link)
-	if err != nil {
-		return nil, err
-	}
-	if inv.Device == st.DeviceID() {
-		return nil, errors.New("pairing: that invite is from this device")
-	}
-	conn, err := relay.Dial(ctx, inv.Relay, &protocol.Hello{V: protocol.Version, Room: crypto.PairRoom(inv.Code), Pair: true, Device: st.DeviceID()})
-	if err != nil {
-		return nil, fmt.Errorf("pairing: connect to relay: %w", err)
+		return config.Device{}, err
 	}
 	defer conn.Close()
+	for {
+		m, err := conn.Recv(ctx)
+		if err != nil {
+			return config.Device{}, err
+		}
+		if m.Ready {
+			show(inv.link())
+		}
+		if m.Join == nil {
+			continue
+		}
+		var d config.Device
+		b, err := crypto.Open(inv.joinKey(), m.Join, nil)
+		if err != nil {
+			continue // it doesn't know the code
+		}
+		if err := json.Unmarshal(b, &d); err != nil {
+			return config.Device{}, err
+		}
+		d.Added = time.Now().UTC()
+		group := state.Group()
+		group.Devices = append(slices.DeleteFunc(group.Devices, func(x config.Device) bool { return x.ID == d.ID }), d)
+		b, _ = json.Marshal(group)
+		welcome, err := crypto.SealTo(state.Identity, d.Pub, b, inv.welcomeContext())
+		if err != nil {
+			return config.Device{}, err
+		}
+		if err := errors.Join(conn.Send(ctx, &protocol.Message{Welcome: welcome}), conn.Close()); err != nil {
+			return config.Device{}, err
+		}
+		_, err = state.AddDevices(d)
+		return d, err
+	}
+}
 
-	ph := &protocol.PairHello{Device: st.DeviceID(), Name: st.Name(), Kind: kind, Pub: st.Identity().Public()}
-	ph.MAC = helloMAC(inv.Code, ph)
-	if err := conn.Send(ctx, &protocol.Message{Kind: protocol.KindPairHello, PairHello: ph}); err != nil {
-		return nil, err
+// Join replaces this device's group with that of the device that made link,
+// and returns that device's name.
+func Join(ctx context.Context, state *config.State, link string) (inviter string, err error) {
+	inv, err := parseLink(link)
+	if err != nil {
+		return "", err
+	}
+	if bytes.Equal(inv.key, state.Identity.PublicKey().Bytes()) {
+		return "", errors.New("this link is for another device to use")
+	}
+	conn, err := inv.dial(ctx)
+	if err != nil {
+		return "", err
+	}
+	defer conn.Close()
+	me, _ := json.Marshal(config.Device{ID: state.DeviceID(), Name: state.Settings().Name, Pub: state.Identity.PublicKey().Bytes()})
+	if err := conn.Send(ctx, &protocol.Message{Join: crypto.Seal(inv.joinKey(), me, nil)}); err != nil {
+		return "", err
 	}
 	for {
 		m, err := conn.Recv(ctx)
 		if err != nil {
-			return nil, fmt.Errorf("pairing: waiting for inviter: %w", err)
+			return "", fmt.Errorf("no answer from %s: %w", inv.name, err)
 		}
-		if m.Kind != protocol.KindPairWelcome || m.PairWelcome == nil || m.PairWelcome.Sealed == nil {
+		if m.Welcome == nil {
 			continue
 		}
-		pw := m.PairWelcome
-		if !hmac.Equal(pw.MAC, welcomeMAC(inv.Code, pw.Sealed)) || !hmac.Equal(pw.Sealed.Sender, inv.Pub) {
-			continue
+		sender, b, err := crypto.OpenFrom(state.Identity, m.Welcome, inv.welcomeContext())
+		if err != nil || !bytes.Equal(sender, inv.key) {
+			continue // not from the inviter
 		}
-		pt, err := crypto.OpenFrom(st.Identity(), pw.Sealed, engine.WelcomeInfo)
-		if err != nil {
-			return nil, err
+		var group config.Group
+		if err := json.Unmarshal(b, &group); err != nil {
+			return "", err
 		}
-		var w Welcome
-		if err := json.Unmarshal(pt, &w); err != nil || len(w.Key) != crypto.KeySize {
-			return nil, errors.New("pairing: malformed welcome")
+		if err := state.Set("relay", inv.relay); err != nil {
+			return "", err
 		}
-		g := &crypto.GroupKey{Epoch: w.Epoch}
-		copy(g.Key[:], w.Key)
-		if err := st.JoinGroup(g, w.Devices); err != nil {
-			return nil, err
-		}
-		if w.Relay != "" {
-			_ = st.Update(func(f *config.File) { f.Settings.RelayURL = w.Relay })
-		}
-		return inv, nil
+		return inv.name, state.JoinGroup(group)
 	}
 }

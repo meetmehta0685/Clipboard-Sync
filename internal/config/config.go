@@ -1,198 +1,153 @@
-// Package config persists a device's settings and group membership. Secrets
-// live in the keystore; this file only holds public data.
+// Package config persists a device's settings, its group and its place in the
+// clip stream. The identity and group keys live in the keystore; everything
+// else is in config.json.
 package config
 
 import (
-	"bytes"
+	"crypto/ecdh"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
-
-	"github.com/google/uuid"
 
 	"github.com/meetmehta0685/Clipboard-Sync/internal/crypto"
 	"github.com/meetmehta0685/Clipboard-Sync/internal/keystore"
 )
 
-// Device is a member of the sync group.
+// Device is a member of a group.
 type Device struct {
 	ID    string    `json:"id"`
 	Name  string    `json:"name"`
 	Pub   []byte    `json:"pub"`
-	Kind  string    `json:"kind"` // "desktop" | "phone"
 	Added time.Time `json:"added"`
 }
 
-// Settings are user-tunable options.
-type Settings struct {
-	RelayURL      string   `json:"relay_url"`
-	LAN           bool     `json:"lan"`
-	LANPort       int      `json:"lan_port"` // 0 = random
-	MaxClipBytes  int64    `json:"max_clip_bytes"`
-	SyncImages    bool     `json:"sync_images"`
-	FilterSecrets bool     `json:"filter_secrets"` // regex filter for card numbers, API keys...
-	ExtraFilters  []string `json:"extra_filters,omitempty"`
-	HistoryLimit  int      `json:"history_limit"`
-	HistoryTTL    Duration `json:"history_ttl"`
-	PollInterval  Duration `json:"poll_interval"`
-	DownloadDir   string   `json:"download_dir"`
+// Group is everything a device needs to be a member. It is what pairing and
+// rekeying send, sealed to one device.
+type Group struct {
+	Key     crypto.GroupKey `json:"key"`
+	Epoch   int             `json:"epoch"` // grows with every key rotation
+	Devices []Device        `json:"devices"`
 }
 
-// Defaults returns sensible settings.
-func Defaults() Settings {
+// Settings are the options a user can change.
+type Settings struct {
+	Name          string `json:"name"`
+	Relay         string `json:"relay"` // http(s) URL, or empty for LAN only
+	LAN           bool   `json:"lan"`
+	LANPort       uint16 `json:"lan_port"` // 0 picks a free port
+	SyncImages    bool   `json:"sync_images"`
+	FilterSecrets bool   `json:"filter_secrets"`
+	HistoryLimit  uint   `json:"history_limit"` // clips to keep, 0 for no limit
+	HistoryDays   uint   `json:"history_days"`  // days to keep them, 0 for no limit
+	DownloadDir   string `json:"download_dir"`
+}
+
+func defaults() Settings {
+	name, _ := os.Hostname()
 	home, _ := os.UserHomeDir()
 	return Settings{
-		RelayURL:      "ws://localhost:8787/ws",
+		Name:          name,
+		Relay:         "http://localhost:8787",
 		LAN:           true,
-		MaxClipBytes:  25 << 20,
 		SyncImages:    true,
 		FilterSecrets: true,
 		HistoryLimit:  500,
-		HistoryTTL:    Duration(7 * 24 * time.Hour),
-		PollInterval:  Duration(300 * time.Millisecond),
+		HistoryDays:   7,
 		DownloadDir:   filepath.Join(home, "Downloads", "ClipSync"),
 	}
 }
 
-// File is the on-disk config.json.
-type File struct {
+// file is config.json.
+type file struct {
 	DeviceID string   `json:"device_id"`
-	Name     string   `json:"name"`
 	Settings Settings `json:"settings"`
-	Epoch    uint32   `json:"epoch"`
+	Epoch    int      `json:"epoch"`
 	Devices  []Device `json:"devices"`
-	// LastClock is the highest Lamport time seen, restored on restart.
-	LastClock uint64 `json:"last_clock"`
-	// RelayGen/RelaySeq is the relay catch-up cursor for the current room.
-	RelayGen string `json:"relay_gen,omitempty"`
-	RelaySeq uint64 `json:"relay_seq,omitempty"`
+	Clock    int64    `json:"clock"` // highest Lamport time seen
+	// The last relay message processed; see protocol.Hello.
+	RelayGen string `json:"relay_gen"`
+	RelaySeq uint64 `json:"relay_seq"`
 }
 
+// Names of the secrets in the keystore.
 const (
-	secretIdentity = "identity"
-	secretGroup    = "group-key"
-	secretHistory  = "history-secret"
+	identitySecret = "identity"
+	groupSecret    = "group-key"
 )
 
-// State is the loaded config plus secrets. Methods are safe for concurrent use.
+// State is a loaded profile. It is safe for concurrent use.
 type State struct {
-	Dir  string
-	keys keystore.Store
+	Dir      string
+	Identity *ecdh.PrivateKey
+	keys     keystore.Store
 
-	mu       sync.RWMutex
-	file     File
-	identity *crypto.Identity
-	group    *crypto.GroupKey
+	mu   sync.Mutex
+	file file
+	key  crypto.GroupKey
 }
 
-// DefaultDir is ~/.config/clipsync (or the OS equivalent). CLIPSYNC_HOME
-// overrides it, which is how you run two daemons on one machine.
-func DefaultDir() string {
-	if d := os.Getenv("CLIPSYNC_HOME"); d != "" {
-		return d
-	}
-	d, err := os.UserConfigDir()
-	if err != nil {
-		d = "."
-	}
-	return filepath.Join(d, "clipsync")
-}
-
-// Load opens or initialises the state in dir. A brand-new device gets an
-// identity and a solo group, so it can be paired either way afterwards.
+// Load opens the profile in dir, creating one with a new identity and a group
+// of its own if there is none.
 func Load(dir string, keys keystore.Store) (*State, error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
 	}
-	s := &State{Dir: dir, keys: keys}
+	s := &State{Dir: dir, keys: keys, file: file{Settings: defaults()}}
 	b, err := os.ReadFile(s.path())
-	switch {
-	case errors.Is(err, os.ErrNotExist):
-		host, _ := os.Hostname()
-		s.file = File{DeviceID: uuid.NewString(), Name: host, Settings: Defaults()}
-	case err != nil:
-		return nil, err
-	default:
-		s.file.Settings = Defaults()
-		if err := json.Unmarshal(b, &s.file); err != nil {
-			return nil, fmt.Errorf("config: %s: %w", s.path(), err)
-		}
+	if errors.Is(err, os.ErrNotExist) {
+		return s, s.create()
 	}
-
-	if raw, err := keys.Get(secretIdentity); err == nil {
-		if s.identity, err = crypto.IdentityFromBytes(raw); err != nil {
-			return nil, err
-		}
-	} else if errors.Is(err, keystore.ErrNotFound) {
-		if s.identity, err = crypto.NewIdentity(); err != nil {
-			return nil, err
-		}
-		if err := keys.Set(secretIdentity, s.identity.Bytes()); err != nil {
-			return nil, fmt.Errorf("config: store identity: %w", err)
-		}
-	} else {
+	if err != nil {
 		return nil, err
 	}
-
-	if raw, err := keys.Get(secretGroup); err == nil && len(raw) == crypto.KeySize {
-		s.group = &crypto.GroupKey{Epoch: s.file.Epoch}
-		copy(s.group.Key[:], raw)
-	} else if err == nil || errors.Is(err, keystore.ErrNotFound) {
-		if err := s.resetGroupLocked(); err != nil {
-			return nil, err
-		}
-	} else {
+	if err := json.Unmarshal(b, &s.file); err != nil {
+		return nil, fmt.Errorf("%s: %w", s.path(), err)
+	}
+	// Never replace missing secrets: the keychain may just be locked, and new
+	// ones would throw this device out of its group.
+	identity, err := s.secret(identitySecret)
+	if err != nil {
 		return nil, err
 	}
-
-	if _, err := keys.Get(secretHistory); errors.Is(err, keystore.ErrNotFound) {
-		if err := keys.Set(secretHistory, crypto.RandomBytes(32)); err != nil {
-			return nil, err
-		}
+	if s.Identity, err = ecdh.X25519().NewPrivateKey(identity); err != nil {
+		return nil, err
 	}
+	s.key, err = s.secret(groupSecret)
+	return s, err
+}
 
-	s.ensureSelfLocked()
-	return s, s.saveLocked()
+func (s *State) secret(name string) ([]byte, error) {
+	b, err := s.keys.Get(name)
+	if err == nil && len(b) != crypto.KeySize {
+		err = errors.New("wrong size")
+	}
+	if err != nil {
+		return nil, fmt.Errorf("read %s from the keystore: %w (if it is gone for good, delete %s and pair again)", name, err, s.Dir)
+	}
+	return b, nil
+}
+
+func (s *State) create() error {
+	s.Identity = crypto.NewIdentity()
+	if err := s.keys.Set(identitySecret, s.Identity.Bytes()); err != nil {
+		return err
+	}
+	s.file.DeviceID = rand.Text()
+	return s.LeaveGroup()
 }
 
 func (s *State) path() string { return filepath.Join(s.Dir, "config.json") }
 
-func (s *State) resetGroupLocked() error {
-	g, err := crypto.NewGroupKey(1)
-	if err != nil {
-		return err
-	}
-	if err := s.keys.Set(secretGroup, g.Key[:]); err != nil {
-		return fmt.Errorf("config: store group key: %w", err)
-	}
-	s.group = g
-	s.file.Epoch = g.Epoch
-	s.file.Devices = nil
-	s.file.RelayGen, s.file.RelaySeq = "", 0
-	return nil
-}
-
-func (s *State) ensureSelfLocked() {
-	for i, d := range s.file.Devices {
-		if d.ID == s.file.DeviceID {
-			s.file.Devices[i].Pub = s.identity.Public()
-			s.file.Devices[i].Name = s.file.Name
-			return
-		}
-	}
-	s.file.Devices = append(s.file.Devices, Device{
-		ID: s.file.DeviceID, Name: s.file.Name, Pub: s.identity.Public(), Kind: "desktop", Added: time.Now().UTC(),
-	})
-}
-
-func (s *State) saveLocked() error {
+// save writes config.json. The caller holds mu.
+func (s *State) save() error {
 	b, err := json.MarshalIndent(s.file, "", "  ")
 	if err != nil {
 		return err
@@ -205,77 +160,153 @@ func (s *State) saveLocked() error {
 }
 
 // DeviceID returns this device's ID.
-func (s *State) DeviceID() string { s.mu.RLock(); defer s.mu.RUnlock(); return s.file.DeviceID }
+func (s *State) DeviceID() string { return s.file.DeviceID }
 
-// Name returns this device's display name.
-func (s *State) Name() string { s.mu.RLock(); defer s.mu.RUnlock(); return s.file.Name }
-
-// Identity returns the device keypair.
-func (s *State) Identity() *crypto.Identity { return s.identity }
-
-// Group returns the current group key.
-func (s *State) Group() *crypto.GroupKey { s.mu.RLock(); defer s.mu.RUnlock(); return s.group }
-
-// Settings returns a copy of the settings.
-func (s *State) Settings() Settings { s.mu.RLock(); defer s.mu.RUnlock(); return s.file.Settings }
-
-// Devices returns a copy of the device list.
-func (s *State) Devices() []Device {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return slices.Clone(s.file.Devices)
-}
-
-// Device looks up a member by ID.
-func (s *State) Device(id string) (Device, bool) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	for _, d := range s.file.Devices {
-		if d.ID == id {
-			return d, true
-		}
-	}
-	return Device{}, false
-}
-
-// DeviceByPub looks up a member by public key.
-func (s *State) DeviceByPub(pub []byte) (Device, bool) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	for _, d := range s.file.Devices {
-		if bytes.Equal(d.Pub, pub) {
-			return d, true
-		}
-	}
-	return Device{}, false
-}
-
-// HistorySecret returns the random secret for at-rest history encryption.
-func (s *State) HistorySecret() ([]byte, error) { return s.keys.Get(secretHistory) }
-
-// LastClock returns the persisted Lamport high-water mark.
-func (s *State) LastClock() uint64 { s.mu.RLock(); defer s.mu.RUnlock(); return s.file.LastClock }
-
-// SetLastClock persists the Lamport high-water mark if it grew.
-func (s *State) SetLastClock(c uint64) error {
+// Settings returns the current settings.
+func (s *State) Settings() Settings {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if c <= s.file.LastClock {
-		return nil
-	}
-	s.file.LastClock = c
-	return s.saveLocked()
+	return s.file.Settings
 }
 
-// RelayCursor returns the relay catch-up position.
+// Set changes the setting with the given JSON name.
+func (s *State) Set(key, value string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	next := s.file.Settings
+	quoted, _ := json.Marshal(value)
+	// Try the value as JSON for numbers and booleans, then as a string.
+	if next.decode(key, value) != nil {
+		if err := next.decode(key, string(quoted)); err != nil {
+			return err
+		}
+	}
+	if next.Relay = strings.TrimSuffix(next.Relay, "/"); next.Relay != "" {
+		u, err := url.Parse(next.Relay)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			return errors.New("relay must be an http:// or https:// URL")
+		}
+	}
+	s.file.Settings = next
+	if key == "name" {
+		s.upsert(s.self())
+	}
+	return s.save()
+}
+
+func (s *Settings) decode(key, value string) error {
+	next := *s
+	dec := json.NewDecoder(strings.NewReader(fmt.Sprintf("{%q: %s}", key, value)))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&next); err != nil {
+		return err
+	}
+	*s = next
+	return nil
+}
+
+// Group returns the current group.
+func (s *State) Group() Group {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return Group{Key: s.key, Epoch: s.file.Epoch, Devices: slices.Clone(s.file.Devices)}
+}
+
+// Device looks up a member of the group.
+func (s *State) Device(id string) (Device, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	i := slices.IndexFunc(s.file.Devices, func(d Device) bool { return d.ID == id })
+	if i < 0 {
+		return Device{}, false
+	}
+	return s.file.Devices[i], true
+}
+
+// self describes this device as of now.
+func (s *State) self() Device {
+	return Device{ID: s.file.DeviceID, Name: s.file.Settings.Name, Pub: s.Identity.PublicKey().Bytes(), Added: time.Now().UTC()}
+}
+
+// upsert adds a device, or updates it if d is newer than what is known.
+func (s *State) upsert(d Device) (changed bool) {
+	i := slices.IndexFunc(s.file.Devices, func(x Device) bool { return x.ID == d.ID })
+	switch {
+	case i < 0:
+		s.file.Devices = append(s.file.Devices, d)
+	case d.Added.After(s.file.Devices[i].Added):
+		s.file.Devices[i] = d
+	default:
+		return false
+	}
+	return true
+}
+
+// AddDevices merges devices into the group and reports whether anything
+// changed. Removing one takes a new group key instead.
+func (s *State) AddDevices(devices ...Device) (changed bool, err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, d := range devices {
+		changed = s.upsert(d) || changed
+	}
+	if !changed {
+		return false, nil
+	}
+	return true, s.save()
+}
+
+// JoinGroup replaces this device's group with g, which must include it.
+func (s *State) JoinGroup(g Group) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.join(g)
+}
+
+// LeaveGroup moves this device to a new group of its own.
+func (s *State) LeaveGroup() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.join(Group{Key: crypto.NewGroupKey(), Epoch: 1, Devices: []Device{s.self()}})
+}
+
+func (s *State) join(g Group) error {
+	if len(g.Key) != crypto.KeySize {
+		return errors.New("malformed group key")
+	}
+	if err := s.keys.Set(groupSecret, g.Key); err != nil {
+		return err
+	}
+	s.key = g.Key
+	s.file.Epoch = g.Epoch
+	s.file.Devices = slices.Clone(g.Devices)
+	return s.save()
+}
+
+// Clock returns the highest Lamport time recorded.
+func (s *State) Clock() int64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.file.Clock
+}
+
+// SetClock records a Lamport time.
+func (s *State) SetClock(clock int64) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.file.Clock = clock
+	return s.save()
+}
+
+// RelayCursor returns the last relay message processed.
 func (s *State) RelayCursor() (gen string, seq uint64) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	return s.file.RelayGen, s.file.RelaySeq
 }
 
-// SetRelayCursor records the last relay sequence number processed. A new
-// generation resets the cursor.
+// SetRelayCursor records a processed relay message. It never moves backwards
+// within a generation.
 func (s *State) SetRelayCursor(gen string, seq uint64) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -283,151 +314,5 @@ func (s *State) SetRelayCursor(gen string, seq uint64) error {
 		return nil
 	}
 	s.file.RelayGen, s.file.RelaySeq = gen, seq
-	return s.saveLocked()
-}
-
-// Update applies f to the settings and saves.
-func (s *State) Update(f func(*File)) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	f(&s.file)
-	s.ensureSelfLocked()
-	return s.saveLocked()
-}
-
-// MergeDevices adds devices we didn't know about (control messages only ever
-// add; removal goes through a rekey).
-func (s *State) MergeDevices(devs []Device) (added int, err error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for _, d := range devs {
-		if !slices.ContainsFunc(s.file.Devices, func(x Device) bool { return x.ID == d.ID }) {
-			s.file.Devices = append(s.file.Devices, d)
-			added++
-		}
-	}
-	if added == 0 {
-		return 0, nil
-	}
-	return added, s.saveLocked()
-}
-
-// JoinGroup replaces the group with one received during pairing or a rekey.
-func (s *State) JoinGroup(g *crypto.GroupKey, devices []Device) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if err := s.keys.Set(secretGroup, g.Key[:]); err != nil {
-		return err
-	}
-	s.group = g
-	s.file.Epoch = g.Epoch
-	s.file.Devices = slices.Clone(devices)
-	s.file.RelayGen, s.file.RelaySeq = "", 0 // new key, new room
-	s.ensureSelfLocked()
-	return s.saveLocked()
-}
-
-// LeaveGroup discards the group and starts a fresh solo one.
-func (s *State) LeaveGroup() error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if err := s.resetGroupLocked(); err != nil {
-		return err
-	}
-	s.ensureSelfLocked()
-	return s.saveLocked()
-}
-
-// Duration marshals as a Go duration string ("300ms").
-type Duration time.Duration
-
-func (d Duration) MarshalJSON() ([]byte, error) { return json.Marshal(time.Duration(d).String()) }
-
-func (d *Duration) UnmarshalJSON(b []byte) error {
-	var s string
-	if err := json.Unmarshal(b, &s); err != nil {
-		return err
-	}
-	v, err := time.ParseDuration(s)
-	if err != nil {
-		return err
-	}
-	*d = Duration(v)
-	return nil
-}
-
-// D returns the value as a time.Duration.
-func (d Duration) D() time.Duration { return time.Duration(d) }
-
-// Keys accepted by Set, for help text.
-var SettableKeys = []string{"name", "relay_url", "lan", "lan_port", "sync_images", "filter_secrets",
-	"max_clip_bytes", "history_limit", "history_ttl", "poll_interval", "download_dir"}
-
-// Set changes one setting by name from a string value. f is left untouched
-// if the value is invalid.
-func Set(f *File, key, value string) error {
-	nf := *f
-	if err := set(&nf, key, value); err != nil {
-		return err
-	}
-	*f = nf
-	return nil
-}
-
-func set(f *File, key, value string) error {
-	parseBool := func() (bool, error) {
-		switch strings.ToLower(value) {
-		case "true", "on", "yes", "1":
-			return true, nil
-		case "false", "off", "no", "0":
-			return false, nil
-		}
-		return false, fmt.Errorf("%s: want true or false", key)
-	}
-	var err error
-	s := &f.Settings
-	switch key {
-	case "name":
-		f.Name = value
-	case "relay_url":
-		if value != "" && !strings.HasPrefix(value, "ws://") && !strings.HasPrefix(value, "wss://") {
-			return errors.New("relay_url must start with ws:// or wss://")
-		}
-		s.RelayURL = value
-	case "lan":
-		s.LAN, err = parseBool()
-	case "sync_images":
-		s.SyncImages, err = parseBool()
-	case "filter_secrets":
-		s.FilterSecrets, err = parseBool()
-	case "lan_port":
-		s.LANPort, err = strconv.Atoi(value)
-	case "history_limit":
-		s.HistoryLimit, err = strconv.Atoi(value)
-	case "max_clip_bytes":
-		s.MaxClipBytes, err = strconv.ParseInt(value, 10, 64)
-	case "history_ttl", "poll_interval":
-		var d time.Duration
-		if d, err = time.ParseDuration(value); err == nil {
-			if key == "history_ttl" {
-				s.HistoryTTL = Duration(d)
-			} else {
-				s.PollInterval = Duration(d)
-			}
-		}
-	case "download_dir":
-		s.DownloadDir = value
-	default:
-		return fmt.Errorf("unknown setting %q (have: %s)", key, strings.Join(SettableKeys, ", "))
-	}
-	return err
-}
-
-// File returns a copy of the on-disk config.
-func (s *State) File() File {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	f := s.file
-	f.Devices = slices.Clone(f.Devices)
-	return f
+	return s.save()
 }

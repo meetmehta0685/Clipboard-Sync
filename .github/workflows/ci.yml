@@ -16,17 +16,14 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
-      - name: X11 headers (clipboard backend)
-        if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libx11-dev
       - run: go vet ./...
       - run: go test -race ./...
-        if: runner.os != 'Windows'
-      - run: go test ./...
-        if: runner.os == 'Windows'
 
   web:
     runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: web
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
@@ -37,12 +34,15 @@ jobs:
           node-version: 24
           cache: pnpm
           cache-dependency-path: web/pnpm-lock.yaml
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm test
+      - run: pnpm build
+
+  demo:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
-      - run: pnpm install --frozen-lockfile
-        working-directory: web
-      - run: pnpm typecheck && pnpm test && pnpm build
-        working-directory: web
-      - name: Go decrypts what the browser encrypted
-        run: go test ./internal/crypto -run 'Vectors|JSVectors' -v
+      - run: make demo

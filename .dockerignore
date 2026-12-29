@@ -1,6 +1,8 @@
-bin
-dist
+*
+!cmd/relay
+!internal
+!go.mod
+!go.sum
+!web
+web/dist
 web/node_modules
-web/.next
-web/out
-.git

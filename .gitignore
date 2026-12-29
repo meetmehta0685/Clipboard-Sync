@@ -1,12 +1,5 @@
-/bin/
-/dist/
-*.db
-*.db-wal
-*.db-shm
 .DS_Store
-web/node_modules/
-web/.next/
-web/out/
-web/tsconfig.tsbuildinfo
-web/test/js_vectors.json
 /.run/
+/bin/
+/web/dist/
+/web/node_modules/

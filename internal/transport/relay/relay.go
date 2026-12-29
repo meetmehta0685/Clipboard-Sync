@@ -1,10 +1,8 @@
-// Package relay is the WebSocket client for the clipsync relay server.
+// Package relay is the client for the relay server.
 package relay
 
 import (
 	"context"
-	"errors"
-	"fmt"
 	"log/slog"
 	"math/rand/v2"
 	"sync/atomic"
@@ -16,145 +14,124 @@ import (
 	"github.com/meetmehta0685/Clipboard-Sync/internal/transport"
 )
 
-// MaxFrame bounds a single WebSocket message. A 256 KiB chunk is ~350 KiB
-// once base64'd into JSON.
-const MaxFrame = 1 << 20
-
-// Client keeps a connection to one relay room open.
-type Client struct {
-	URL string
-	// Hello is called on every (re)connect so Since reflects the latest clock.
-	Hello func() *protocol.Hello
-	Log   *slog.Logger
-
-	q         *transport.Queue
-	connected atomic.Bool
+// Transport keeps a connection to one relay room.
+type Transport struct {
+	url   string
+	hello func() *protocol.Hello
+	log   *slog.Logger
+	queue atomic.Pointer[transport.Queue] // nil while disconnected
 }
 
-// New creates a relay transport.
-func New(url string, hello func() *protocol.Hello, log *slog.Logger) *Client {
-	if log == nil {
-		log = slog.Default()
+// New creates a transport for the relay at url. hello is called on every
+// connection, so it can resume from the latest cursor.
+func New(url string, hello func() *protocol.Hello, log *slog.Logger) *Transport {
+	return &Transport{url: url, hello: hello, log: log}
+}
+
+func (t *Transport) Name() string    { return "relay" }
+func (t *Transport) Connected() bool { return t.queue.Load() != nil }
+
+func (t *Transport) Send(m *protocol.Message) {
+	if q := t.queue.Load(); q != nil {
+		q.Push(m)
 	}
-	return &Client{URL: url, Hello: hello, Log: log, q: transport.NewQueue()}
 }
 
-func (c *Client) Name() string    { return "relay" }
-func (c *Client) Connected() bool { return c.connected.Load() }
-
-func (c *Client) Send(ctx context.Context, m *protocol.Message) { c.q.Push(ctx, m) }
+const (
+	minBackoff = 500 * time.Millisecond
+	maxBackoff = 30 * time.Second
+)
 
 // Run reconnects with jittered exponential backoff until ctx ends.
-func (c *Client) Run(ctx context.Context, inbox chan<- transport.Incoming) error {
-	backoff := 500 * time.Millisecond
+func (t *Transport) Run(ctx context.Context, inbox chan<- transport.Incoming) error {
+	backoff := minBackoff
 	for {
 		start := time.Now()
-		err := c.session(ctx, inbox)
+		err := t.session(ctx, inbox)
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if time.Since(start) > 30*time.Second {
-			backoff = 500 * time.Millisecond
+		if time.Since(start) > maxBackoff {
+			backoff = minBackoff
 		}
-		c.Log.Warn("relay disconnected", "url", c.URL, "err", err, "retry_in", backoff)
-		sleep := backoff/2 + rand.N(backoff/2+1)
+		t.log.Warn("relay disconnected", "url", t.url, "err", err)
 		select {
-		case <-time.After(sleep):
+		case <-time.After(backoff/2 + rand.N(backoff/2)):
 		case <-ctx.Done():
 			return ctx.Err()
 		}
-		backoff = min(backoff*2, 30*time.Second)
+		backoff = min(backoff*2, maxBackoff)
 	}
 }
 
-func (c *Client) session(ctx context.Context, inbox chan<- transport.Incoming) error {
-	conn, err := Dial(ctx, c.URL, c.Hello())
+func (t *Transport) session(ctx context.Context, inbox chan<- transport.Incoming) error {
+	conn, err := Dial(ctx, t.url, t.hello())
 	if err != nil {
 		return err
 	}
-	defer conn.Close()
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
+	defer conn.ws.CloseNow()
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
 
-	c.q.SetOpen(true)
-	c.connected.Store(true)
-	defer func() {
-		c.connected.Store(false)
-		c.q.SetOpen(false)
-	}()
-	c.Log.Info("relay connected", "url", c.URL)
-
-	errc := make(chan error, 2)
+	queue := transport.NewQueue()
+	defer t.queue.Store(nil)
 	go func() {
-		for {
-			m, err := c.q.Next(ctx)
-			if err != nil {
-				errc <- err
-				return
-			}
+		for m := queue.Next(ctx); m != nil; m = queue.Next(ctx) {
 			if err := conn.Send(ctx, m); err != nil {
-				errc <- err
+				cancel(err)
 				return
 			}
 		}
 	}()
-	go func() {
-		reply := func(m *protocol.Message) { c.q.Push(ctx, m) }
-		for {
-			m, err := conn.Recv(ctx)
-			if err != nil {
-				errc <- err
-				return
+	go func() { cancel(conn.keepAlive(ctx)) }()
+
+	for {
+		m, err := conn.Recv(ctx)
+		if err != nil {
+			if cause := context.Cause(ctx); cause != nil {
+				return cause
 			}
-			if m.Kind == protocol.KindError {
-				errc <- fmt.Errorf("relay: %s", m.Error)
-				return
-			}
-			select {
-			case inbox <- transport.Incoming{Msg: m, Via: "relay", Reply: reply}:
-			case <-ctx.Done():
-				errc <- ctx.Err()
-				return
-			}
+			return err
 		}
-	}()
-	return <-errc
+		if m.Ready {
+			t.log.Info("relay connected", "url", t.url)
+			t.queue.Store(queue)
+		}
+		select {
+		case inbox <- transport.Incoming{Msg: m, Via: t.Name(), Reply: queue.Push}:
+		case <-ctx.Done():
+		}
+	}
 }
 
-// Conn is a raw relay connection, used directly by pairing.
-type Conn struct {
-	ws *websocket.Conn
-}
+// Conn is a connection to a relay room.
+type Conn struct{ ws *websocket.Conn }
 
-// Dial connects to the relay and joins the room described by hello.
+// Dial connects to the relay at url and joins the room in hello.
 func Dial(ctx context.Context, url string, hello *protocol.Hello) (*Conn, error) {
-	dctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	ws, _, err := websocket.Dial(dctx, url, nil)
+	ws, _, err := websocket.Dial(ctx, url+"/ws", nil)
 	if err != nil {
 		return nil, err
 	}
-	ws.SetReadLimit(MaxFrame)
-	c := &Conn{ws: ws}
-	if err := c.Send(dctx, &protocol.Message{Kind: protocol.KindHello, Hello: hello}); err != nil {
+	ws.SetReadLimit(protocol.MaxFrame)
+	c := &Conn{ws}
+	if err := c.Send(ctx, &protocol.Message{Hello: hello}); err != nil {
 		ws.CloseNow()
 		return nil, err
 	}
 	return c, nil
 }
 
-// Send writes one message.
+// Send writes a message.
 func (c *Conn) Send(ctx context.Context, m *protocol.Message) error {
-	b, err := protocol.Encode(m)
-	if err != nil {
-		return err
-	}
-	wctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	return c.ws.Write(wctx, websocket.MessageText, b)
+	return c.ws.Write(ctx, websocket.MessageText, protocol.Encode(m))
 }
 
-// Recv reads one message.
+// Recv reads a message.
 func (c *Conn) Recv(ctx context.Context) (*protocol.Message, error) {
 	_, b, err := c.ws.Read(ctx)
 	if err != nil {
@@ -163,11 +140,24 @@ func (c *Conn) Recv(ctx context.Context) (*protocol.Message, error) {
 	return protocol.Decode(b)
 }
 
-// Close closes the connection.
-func (c *Conn) Close() error {
-	err := c.ws.Close(websocket.StatusNormalClosure, "")
-	if errors.Is(err, context.Canceled) {
-		return nil
+// Close says goodbye. If it returns nil, the relay has processed everything
+// sent before it.
+func (c *Conn) Close() error { return c.ws.Close(websocket.StatusNormalClosure, "") }
+
+// keepAlive pings the relay until it stops answering, which is how a laptop
+// that slept finds out that its connection is dead.
+func (c *Conn) keepAlive(ctx context.Context) error {
+	for {
+		select {
+		case <-time.After(30 * time.Second):
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+		pong, cancel := context.WithTimeout(ctx, 15*time.Second)
+		err := c.ws.Ping(pong)
+		cancel()
+		if err != nil {
+			return err
+		}
 	}
-	return err
 }

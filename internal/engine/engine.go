@@ -1,24 +1,22 @@
-// Package engine is the sync core: it turns local clipboard changes into
-// encrypted envelopes sent on every transport, and applies remote envelopes
-// with Lamport ordering, dedupe and echo-loop prevention.
+// Package engine is the core of sync. It sends what the user copies to the
+// group and puts what arrives on the clipboard.
+//
+// Clips are ordered by a Lamport clock, with ties broken by device ID. The
+// highest one wins on every device, so all clipboards converge whatever order
+// messages arrive in.
 package engine
 
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
-	"os"
-	"path/filepath"
 	"slices"
-	"sort"
-	"strings"
 	"sync"
 	"time"
-
-	"github.com/google/uuid"
 
 	"github.com/meetmehta0685/Clipboard-Sync/internal/clipboard"
 	"github.com/meetmehta0685/Clipboard-Sync/internal/config"
@@ -26,719 +24,638 @@ import (
 	"github.com/meetmehta0685/Clipboard-Sync/internal/protocol"
 	"github.com/meetmehta0685/Clipboard-Sync/internal/store"
 	"github.com/meetmehta0685/Clipboard-Sync/internal/transport"
-	"github.com/meetmehta0685/Clipboard-Sync/internal/watcher"
 )
 
-// Info strings for sealed messages; mirrored in web/lib/crypto.ts.
 const (
-	RekeyInfo   = "clipsync rekey v1"
-	WelcomeInfo = "clipsync pair welcome v1"
+	// maxOutbox is how many sent clips are kept for resending.
+	maxOutbox = 16
+	// giveUpAfter is how long an incomplete clip may go without a new chunk.
+	// Chunks queue behind those of earlier clips, so it can take a while.
+	giveUpAfter = 10 * time.Minute
 )
 
-// Factory builds the transports for a group. It is called again whenever the
-// group key changes (pairing, rekey), because the relay room changes too.
-type Factory func(g *crypto.GroupKey) []transport.Transport
+// Connect creates the transports for a group.
+type Connect func(crypto.GroupKey) []transport.Transport
 
-// Options configures an Engine.
-type Options struct {
-	State      *config.State
-	Watcher    *watcher.Watcher
-	History    *store.Store // optional
-	Transports Factory
-	Log        *slog.Logger
-	ChunkSize  int           // default protocol.ChunkSize
-	StallAfter time.Duration // re-request missing chunks after this; default 2s
-}
-
-// Event is published to API subscribers (tray, TUI, `clipsyncd watch`).
-type Event struct {
-	Type string      `json:"type"` // "clip" | "devices" | "status"
-	Clip *store.Clip `json:"clip,omitempty"`
-	// Preview is a short description of the clip (Clip.Data never leaves
-	// the daemon's API).
-	Preview string `json:"preview,omitempty"`
-	Remote  bool   `json:"remote,omitempty"`
-	Note    string `json:"note,omitempty"`
-}
-
-type outgoing struct {
-	env    *protocol.Envelope
-	chunks []*protocol.Chunk
-}
-
-// Engine runs sync for one device.
+// Engine syncs one device.
 type Engine struct {
-	opt   Options
-	st    *config.State
-	w     *watcher.Watcher
-	log   *slog.Logger
-	clock *protocol.Lamport
-	seen  *protocol.Seen
-	asm   *protocol.Assembler
+	state   *config.State
+	history *store.Store
+	connect Connect
+	log     *slog.Logger
 
-	mu      sync.Mutex
-	latest  protocol.Stamp
-	outbox  map[string]*outgoing
-	outIDs  []string
-	ts      []transport.Transport
-	subs    map[chan Event]struct{}
-	lat     map[string]*latency
+	pollEvery  time.Duration // how often to check the clipboard
+	stallAfter time.Duration // when to ask for missing chunks
+
 	regroup chan struct{}
+
+	mu         sync.Mutex // guards everything below, clipboard access included
+	watcher    watcher
+	paused     bool
+	skipped    int
+	key        crypto.GroupKey // what transports were created for
+	transports []transport.Transport
+	clock      int64 // highest Lamport time seen
+	latest     stamp // of the clip last on the clipboard
+	received   map[string]bool
+	partials   map[string]*partial
+	outbox     []*outgoing
+	subs       map[chan Event]bool
 }
 
-// New creates an engine. Call Run to start it.
-func New(opt Options) *Engine {
-	if opt.Log == nil {
-		opt.Log = slog.Default()
+// stamp orders clips.
+type stamp struct {
+	clock  int64
+	origin string
+}
+
+func (s stamp) after(o stamp) bool {
+	if s.clock != o.clock {
+		return s.clock > o.clock
 	}
-	if opt.ChunkSize <= 0 {
-		opt.ChunkSize = protocol.ChunkSize
-	}
-	if opt.StallAfter <= 0 {
-		opt.StallAfter = 2 * time.Second
-	}
-	start := opt.State.LastClock()
-	if opt.History != nil {
-		if c, err := opt.History.MaxClock(); err == nil && c > start {
-			start = c
+	return s.origin > o.origin
+}
+
+// partial is a clip that is still missing chunks.
+type partial struct {
+	clip    *protocol.Clip
+	chunks  [][]byte  // nil where missing
+	arrived time.Time // the last chunk
+	asked   time.Time // for the missing ones
+}
+
+func (p *partial) missing() (indexes []int) {
+	for i, c := range p.chunks {
+		if c == nil {
+			indexes = append(indexes, i)
 		}
 	}
+	return indexes
+}
+
+// outgoing is a clip this device sent.
+type outgoing struct {
+	clip  protocol.Clip // without its payload
+	data  []byte
+	acked bool // the relay has it
+}
+
+// New creates an engine for a profile. Run starts it.
+func New(state *config.State, cb clipboard.Clipboard, history *store.Store, connect Connect, log *slog.Logger) *Engine {
+	clock := state.Clock()
 	return &Engine{
-		opt:     opt,
-		st:      opt.State,
-		w:       opt.Watcher,
-		log:     opt.Log,
-		clock:   protocol.NewLamport(start),
-		seen:    protocol.NewSeen(4096),
-		asm:     protocol.NewAssembler(opt.State.Settings().MaxClipBytes + 1024),
-		outbox:  map[string]*outgoing{},
-		subs:    map[chan Event]struct{}{},
-		lat:     map[string]*latency{},
-		regroup: make(chan struct{}, 1),
+		state:      state,
+		history:    history,
+		connect:    connect,
+		log:        log,
+		pollEvery:  300 * time.Millisecond,
+		stallAfter: 2 * time.Second,
+		regroup:    make(chan struct{}, 1),
+		watcher:    watcher{cb: cb, count: -1},
+		clock:      clock,
+		latest:     stamp{clock: clock},
+		received:   map[string]bool{},
+		partials:   map[string]*partial{},
+		subs:       map[chan Event]bool{},
 	}
 }
 
-// Run blocks until ctx is cancelled.
-func (e *Engine) Run(ctx context.Context) error {
-	local := make(chan clipboard.Content, 8)
-	inbox := make(chan transport.Incoming, 256)
-	go func() {
-		if err := e.w.Run(ctx, local); err != nil && !errors.Is(err, context.Canceled) {
-			e.log.Error("watcher stopped", "err", err)
-		}
-	}()
-	go e.supervise(ctx, inbox)
+// Run syncs until ctx ends.
+func (e *Engine) Run(ctx context.Context) {
+	e.mu.Lock()
+	// What is on the clipboard already isn't news.
+	if _, _, err := e.watcher.poll(); err != nil {
+		e.log.Warn("cannot read the clipboard", "err", err)
+	}
+	e.housekeep()
+	e.mu.Unlock()
 
-	sweep := time.NewTicker(e.opt.StallAfter / 2)
+	inbox := make(chan transport.Incoming, 64)
+	var connections sync.WaitGroup
+	connections.Go(func() { e.runTransports(ctx, inbox) })
+	defer connections.Wait()
+
+	poll := time.NewTicker(e.pollEvery)
+	defer poll.Stop()
+	sweep := time.NewTicker(e.stallAfter / 2)
 	defer sweep.Stop()
-	prune := time.NewTicker(time.Hour)
-	defer prune.Stop()
-	e.prune()
-
+	hourly := time.NewTicker(time.Hour)
+	defer hourly.Stop()
 	for {
+		var step func()
 		select {
 		case <-ctx.Done():
-			return ctx.Err()
-		case c := <-local:
-			if _, err := e.Publish(ctx, c); err != nil {
-				e.log.Error("publish failed", "err", err)
-				continue
-			}
-			if err := e.w.Restore(c); err != nil {
-				e.log.Warn("restore local clip failed", "err", err)
-			}
+			return
+		case <-poll.C:
+			step = func() { e.sendCopied() }
 		case in := <-inbox:
-			e.handle(ctx, in)
+			step = func() { e.handle(in) }
 		case <-sweep.C:
-			e.requestMissing(ctx)
-		case <-prune.C:
-			e.prune()
-		}
-	}
-}
-
-// supervise runs the transports for the current group and restarts them when
-// the group changes.
-func (e *Engine) supervise(ctx context.Context, inbox chan<- transport.Incoming) {
-	for {
-		g := e.st.Group()
-		ts := e.opt.Transports(g)
-		tctx, cancel := context.WithCancel(ctx)
-		var wg sync.WaitGroup
-		for _, t := range ts {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				if err := t.Run(tctx, inbox); err != nil && !errors.Is(err, context.Canceled) {
-					e.log.Error("transport stopped", "transport", t.Name(), "err", err)
-				}
-			}()
+			step = e.requestMissing
+		case <-hourly.C:
+			step = e.housekeep
 		}
 		e.mu.Lock()
-		e.ts = ts
+		step()
 		e.mu.Unlock()
-		e.log.Info("sync started", "room", g.RoomID()[:8], "epoch", g.Epoch, "transports", len(ts))
-
-		select {
-		case <-ctx.Done():
-			cancel()
-			wg.Wait()
-			return
-		case <-e.regroup:
-			cancel()
-			wg.Wait()
-		}
 	}
 }
 
-// Regroup restarts transports after the group key changed.
+// runTransports runs the group's transports, replacing them whenever Regroup
+// is called.
+func (e *Engine) runTransports(ctx context.Context, inbox chan<- transport.Incoming) {
+	for ctx.Err() == nil {
+		key := e.state.Group().Key
+		transports := e.connect(key)
+		e.mu.Lock()
+		if !bytes.Equal(key, e.key) {
+			// The rest of what we were being sent under the old key won't come.
+			for id := range e.partials {
+				e.forget(id)
+			}
+		}
+		e.key, e.transports = key, transports
+		e.mu.Unlock()
+
+		session, cancel := context.WithCancel(ctx)
+		var running sync.WaitGroup
+		for _, t := range transports {
+			running.Go(func() {
+				if err := t.Run(session, inbox); session.Err() == nil {
+					e.log.Error("transport stopped", "transport", t.Name(), "err", err)
+				}
+			})
+		}
+		select {
+		case <-ctx.Done():
+		case <-e.regroup:
+		}
+		cancel()
+		running.Wait()
+	}
+}
+
+// SwitchGroup reconnects after this device joined or left a group. What the old
+// one hasn't received isn't for the new one.
+func (e *Engine) SwitchGroup() {
+	e.mu.Lock()
+	e.outbox = nil
+	e.mu.Unlock()
+	e.Regroup()
+}
+
+// Regroup reconnects after the group key or the connection settings changed.
 func (e *Engine) Regroup() {
 	select {
 	case e.regroup <- struct{}{}:
-	default:
+	default: // already pending
 	}
 }
 
-func (e *Engine) broadcast(ctx context.Context, m *protocol.Message) {
+func (e *Engine) broadcast(m *protocol.Message) {
+	for _, t := range e.transports {
+		t.Send(m)
+	}
+}
+
+// Send sends a clip to the other devices and returns its ID. It doesn't touch
+// the local clipboard.
+func (e *Engine) Send(typ string, data []byte) (id string, err error) {
 	e.mu.Lock()
-	ts := slices.Clone(e.ts)
-	e.mu.Unlock()
-	// Multipath: send everywhere and let the receiver dedupe. Simpler than
-	// picking a path, and it makes LAN/relay failover instant.
-	for _, t := range ts {
-		t.Send(ctx, m)
-	}
+	defer e.mu.Unlock()
+	return e.send(typ, data)
 }
 
-// Publish encrypts and sends a local clip, returning its ID.
-func (e *Engine) Publish(ctx context.Context, c clipboard.Content) (string, error) {
-	plaintext := c.Data
-	if c.Type == clipboard.File {
-		plaintext = append(append([]byte(c.Name), 0), c.Data...)
+func (e *Engine) send(typ string, data []byte) (id string, err error) {
+	if len(data) == 0 {
+		return "", errors.New("nothing to send")
 	}
-	if max := e.st.Settings().MaxClipBytes; max > 0 && int64(len(plaintext)) > max {
-		return "", fmt.Errorf("clip too large: %d bytes (max %d)", len(plaintext), max)
+	if len(data) > protocol.MaxClipSize {
+		return "", fmt.Errorf("%d bytes is over the limit of %d", len(data), protocol.MaxClipSize)
 	}
-	g := e.st.Group()
-	env := &protocol.Envelope{
-		ID:     uuid.NewString(),
-		Origin: e.st.DeviceID(),
-		Clock:  e.clock.Tick(),
-		Type:   string(c.Type),
+	clip := protocol.Clip{
+		ID:     rand.Text(),
+		Origin: e.state.DeviceID(),
+		Clock:  e.clock + 1,
+		Type:   typ,
+		Size:   int64(len(data)),
 		Sent:   time.Now().UnixMilli(),
 	}
-	chunks, err := g.SealClip(env, plaintext, e.opt.ChunkSize)
-	if err != nil {
-		return "", err
+	e.advance(clip.Clock)
+	if typ != protocol.File {
+		e.latest = stamp{clip.Clock, clip.Origin}
 	}
-	e.seen.Add(env.ID)
-
-	e.mu.Lock()
-	if s := (protocol.Stamp{Clock: env.Clock, Origin: env.Origin}); s.After(e.latest) {
-		e.latest = s
+	out := &outgoing{clip: clip, data: data}
+	e.outbox = append(e.outbox, out)
+	if len(e.outbox) > maxOutbox {
+		e.outbox = slices.Delete(e.outbox, 0, 1)
 	}
-	e.outbox[env.ID] = &outgoing{env: env, chunks: chunks}
-	e.outIDs = append(e.outIDs, env.ID)
-	for len(e.outIDs) > 16 {
-		delete(e.outbox, e.outIDs[0])
-		e.outIDs = e.outIDs[1:]
+	e.record("sent", &clip, data)
+	for _, m := range e.seal(out) {
+		e.broadcast(m)
 	}
-	e.mu.Unlock()
-
-	clip := store.Clip{ID: env.ID, Origin: env.Origin, Clock: env.Clock, Type: env.Type, Size: env.Size, Created: time.Now(), Local: true, Data: plaintext}
-	e.record(clip, false)
-	_ = e.st.SetLastClock(env.Clock)
-
-	e.broadcast(ctx, &protocol.Message{Kind: protocol.KindClip, Clip: env})
-	if len(chunks) > 0 {
-		go func() {
-			for _, ch := range chunks {
-				if ctx.Err() != nil {
-					return
-				}
-				e.broadcast(ctx, &protocol.Message{Kind: protocol.KindChunk, Chunk: ch})
-			}
-		}()
-	}
-	e.log.Info("sent clip", "id", env.ID[:8], "type", env.Type, "size", env.Size, "clock", env.Clock, "chunks", env.Chunks)
-	return env.ID, nil
+	return clip.ID, nil
 }
 
-func (e *Engine) handle(ctx context.Context, in transport.Incoming) {
+// seal encrypts a clip into the messages that carry it.
+func (e *Engine) seal(out *outgoing) []*protocol.Message {
+	clip := out.clip
+	msgs := []*protocol.Message{{Clip: &clip}}
+	i := 0
+	for data := range slices.Chunk(out.data, protocol.ChunkSize) {
+		payload := e.key.SealChunk(&out.clip, i, data)
+		if i == 0 {
+			clip.Payload = payload
+		} else {
+			msgs = append(msgs, &protocol.Message{Chunk: &protocol.Chunk{ID: clip.ID, Index: i, Payload: payload}})
+		}
+		i++
+	}
+	return msgs
+}
+
+func (e *Engine) advance(clock int64) {
+	if clock <= e.clock {
+		return
+	}
+	e.clock = clock
+	if err := e.state.SetClock(clock); err != nil {
+		e.log.Error("cannot save the clock", "err", err)
+	}
+}
+
+// sendCopied sends what the user copied since the last check, and reports
+// whether there was anything.
+func (e *Engine) sendCopied() bool {
+	c, ok, err := e.watcher.poll()
+	if err != nil {
+		e.log.Debug("cannot read the clipboard", "err", err)
+	}
+	if !ok || e.paused {
+		return false
+	}
+	if reason := blocked(c, e.state.Settings()); reason != "" {
+		e.skipped++
+		e.log.Info("not syncing clip", "reason", reason)
+		return false
+	}
+	if _, err := e.send(c.Type, c.Data); err != nil {
+		e.log.Error("cannot send clip", "err", err)
+		return false
+	}
+	return true
+}
+
+func (e *Engine) handle(in transport.Incoming) {
 	m := in.Msg
-	if m.Seq > 0 && in.Via == "relay" && m.Kind != protocol.KindChunk {
-		_ = e.st.SetRelayCursor(m.Gen, m.Seq)
-	}
-	switch m.Kind {
-	case protocol.KindClip:
-		if m.Clip != nil {
-			e.handleClip(m.Clip, in.Via)
+	switch {
+	case m.Ready:
+		e.resend(in.Reply)
+	case m.Ack != "":
+		if out := e.sent(m.Ack); out != nil {
+			out.acked = true
 		}
-	case protocol.KindChunk:
-		if m.Chunk != nil {
-			e.handleChunk(m.Chunk, in.Via)
-		}
-	case protocol.KindNeed:
-		if m.Need != nil {
-			e.handleNeed(ctx, m.Need, in)
-		}
-	case protocol.KindControl:
-		if m.Control != nil {
-			e.handleControl(m.Control)
-		}
-	case protocol.KindRekey:
-		if m.Rekey != nil {
-			e.handleRekey(m.Rekey)
-		}
-	case protocol.KindReady:
-		if m.Gen != "" {
-			gen, _ := e.st.RelayCursor()
-			if gen != m.Gen {
-				_ = e.st.SetRelayCursor(m.Gen, 0)
+	case m.Clip != nil:
+		e.handleClip(m.Clip, in.Via)
+	case m.Chunk != nil:
+		e.handleChunk(m.Chunk, in.Via)
+	case m.Need != nil:
+		if out := e.sent(m.Need.ID); out != nil {
+			for i, chunk := range e.seal(out) {
+				if i > 0 && slices.Contains(m.Need.Indexes, i) {
+					in.Reply(chunk)
+				}
 			}
 		}
-		e.log.Debug("relay caught up")
+	case m.Roster != nil:
+		e.handleRoster(m.Roster)
+	case m.Rekey != nil:
+		e.handleRekey(m.Rekey)
+	}
+	if m.Gen != "" {
+		if err := e.state.SetRelayCursor(m.Gen, m.Seq); err != nil {
+			e.log.Error("cannot save the relay cursor", "err", err)
+		}
 	}
 }
 
-func (e *Engine) handleClip(env *protocol.Envelope, via string) {
-	if env.Origin == e.st.DeviceID() || e.seen.Has(env.ID) {
+func (e *Engine) sent(id string) *outgoing {
+	i := slices.IndexFunc(e.outbox, func(o *outgoing) bool { return o.clip.ID == id })
+	if i < 0 {
+		return nil
+	}
+	return e.outbox[i]
+}
+
+// resend sends the relay the clips it hasn't acknowledged: those copied while
+// it was unreachable, or lost with the previous connection.
+func (e *Engine) resend(reply func(*protocol.Message)) {
+	for _, out := range e.outbox {
+		if !out.acked {
+			for _, m := range e.seal(out) {
+				reply(m)
+			}
+		}
+	}
+}
+
+func (e *Engine) handleClip(c *protocol.Clip, via string) {
+	if e.received[c.ID] || c.Size <= 0 || c.Size > protocol.MaxClipSize {
 		return
 	}
-	e.clock.Observe(env.Clock)
-	g := e.st.Group()
-	if env.Epoch != g.Epoch {
-		e.log.Debug("clip from another key epoch", "epoch", env.Epoch, "have", g.Epoch)
-		return
-	}
-	if max := e.st.Settings().MaxClipBytes; max > 0 && env.Size > max {
-		e.log.Info("ignoring oversized clip", "size", env.Size)
-		return
-	}
-	// Bound the chunk table we allocate: no sender uses chunks under 1 KiB.
-	if env.Chunks < 1 || env.Chunks > protocol.ChunkCount(env.Size, 1024) {
-		return
-	}
-	first, err := g.OpenClip(env)
+	first, err := e.key.OpenChunk(c, 0, c.Payload)
 	if err != nil {
-		// Don't mark as seen: a genuine copy may still arrive on another path.
-		e.log.Warn("dropping clip that failed to decrypt", "id", env.ID, "via", via)
+		e.log.Warn("ignoring clip", "id", c.ID, "via", via, "err", err)
 		return
 	}
-	if !e.seen.Add(env.ID) {
+	// Only now is the header known to be genuine.
+	e.advance(c.Clock)
+	if c.Origin == e.state.DeviceID() {
 		return
 	}
-	if data, ok := e.asm.Start(env, first); ok {
-		e.deliver(env, data, via)
-	}
+	e.received[c.ID] = true
+	p := &partial{clip: c, chunks: make([][]byte, c.Chunks()), arrived: time.Now()}
+	p.chunks[0] = first
+	e.partials[c.ID] = p
+	e.finish(p, via)
 }
 
 func (e *Engine) handleChunk(c *protocol.Chunk, via string) {
-	env := e.asm.Header(c.ID)
-	if env == nil {
+	p := e.partials[c.ID]
+	if p == nil || c.Index < 0 || c.Index >= len(p.chunks) || p.chunks[c.Index] != nil {
 		return
 	}
-	data, err := e.st.Group().OpenChunk(env, c)
+	data, err := e.key.OpenChunk(p.clip, c.Index, c.Payload)
 	if err != nil {
+		e.log.Warn("ignoring chunk", "id", c.ID, "index", c.Index, "via", via, "err", err)
 		return
 	}
-	if env, full, ok := e.asm.Add(c.ID, c.Index, data); ok {
-		e.deliver(env, full, via)
+	p.chunks[c.Index] = data
+	p.arrived = time.Now()
+	e.finish(p, via)
+}
+
+// finish delivers a clip if it is complete.
+func (e *Engine) finish(p *partial, via string) {
+	if p.missing() != nil {
+		return
+	}
+	clip := p.clip
+	delete(e.partials, clip.ID)
+	data := bytes.Join(p.chunks, nil)
+	if int64(len(data)) != clip.Size {
+		e.log.Warn("ignoring clip of the wrong size", "id", clip.ID, "want", clip.Size, "got", len(data))
+		return
+	}
+	e.log.Info("received clip", "id", clip.ID, "type", clip.Type, "size", clip.Size, "via", via)
+	if !e.record("received", clip, data) {
+		return // it came over another transport, long ago
+	}
+
+	if clip.Type == protocol.File { // doesn't go on the clipboard
+		if err := e.saveFile(data); err != nil {
+			e.log.Error("cannot save file", "err", err)
+		}
+		return
+	}
+	s := stamp{clip.Clock, clip.Origin}
+	if !s.after(e.latest) {
+		return
+	}
+	e.latest = s
+	if clip.Type == protocol.Image && !e.state.Settings().SyncImages {
+		return
+	}
+	// If the user copied something in the meantime, that is newer.
+	if e.sendCopied() {
+		return
+	}
+	if err := e.watcher.write(clipboard.Content{Type: clip.Type, Data: data}); err != nil {
+		e.log.Error("cannot write the clipboard", "err", err)
 	}
 }
 
-func (e *Engine) deliver(env *protocol.Envelope, data []byte, via string) {
-	if !e.st.Group().VerifyHash(env, data) {
-		e.log.Warn("clip hash mismatch", "id", env.ID)
-		return
+// requestMissing asks for the chunks of clips that stopped arriving.
+func (e *Engine) requestMissing() {
+	if !slices.ContainsFunc(e.transports, transport.Transport.Connected) {
+		return // nobody to ask
 	}
-	e.observeLatency(via, env.Sent)
-	clip := store.Clip{ID: env.ID, Origin: env.Origin, Clock: env.Clock, Type: env.Type, Size: env.Size, Created: time.Now(), Data: data}
-	_ = e.st.SetLastClock(e.clock.Now())
-
-	stamp := protocol.Stamp{Clock: env.Clock, Origin: env.Origin}
-	e.mu.Lock()
-	newest := stamp.After(e.latest)
-	if newest {
-		e.latest = stamp
-	}
-	e.mu.Unlock()
-
-	e.record(clip, true)
-	if !newest {
-		// An older clip (replay, or lost the race to a concurrent copy): keep
-		// it in history but don't overwrite a newer clipboard.
-		e.log.Debug("stored older clip", "id", env.ID[:8], "clock", env.Clock)
-		return
-	}
-	if err := e.apply(clip); err != nil {
-		e.log.Error("apply clip failed", "err", err)
-		return
-	}
-	e.log.Info("received clip", "id", env.ID[:8], "type", env.Type, "size", env.Size, "via", via, "clock", env.Clock)
-}
-
-func (e *Engine) apply(c store.Clip) error {
-	switch clipboard.Type(c.Type) {
-	case clipboard.Text:
-		return e.w.WriteRemote(clipboard.Content{Type: clipboard.Text, Data: c.Data})
-	case clipboard.Image:
-		if !e.st.Settings().SyncImages {
-			return nil
-		}
-		return e.w.WriteRemote(clipboard.Content{Type: clipboard.Image, Data: c.Data})
-	case clipboard.File:
-		path, err := e.saveFile(c.Data)
-		if err != nil {
-			return err
-		}
-		e.emit(Event{Type: "status", Note: "saved file to " + path})
-		return nil
-	}
-	return fmt.Errorf("unknown clip type %q", c.Type)
-}
-
-// saveFile writes a received file into the download directory without ever
-// trusting the sender's path.
-func (e *Engine) saveFile(data []byte) (string, error) {
-	rawName, body, ok := bytes.Cut(data, []byte{0})
-	if !ok {
-		return "", errors.New("malformed file clip")
-	}
-	name := filepath.Base(strings.ReplaceAll(string(rawName), "\\", "/"))
-	if name == "." || name == "/" || name == ".." || name == "" {
-		name = "clip"
-	}
-	dir := e.st.Settings().DownloadDir
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return "", err
-	}
-	ext := filepath.Ext(name)
-	stem := strings.TrimSuffix(name, ext)
-	for i := 0; ; i++ {
-		p := filepath.Join(dir, name)
-		if i > 0 {
-			p = filepath.Join(dir, fmt.Sprintf("%s (%d)%s", stem, i, ext))
-		}
-		f, err := os.OpenFile(p, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
-		if errors.Is(err, os.ErrExist) {
+	for id, p := range e.partials {
+		switch {
+		case time.Since(p.arrived) > giveUpAfter:
+			e.log.Warn("giving up on incomplete clip", "id", id)
+			e.forget(id)
+			continue
+		case time.Since(p.arrived) < e.stallAfter, time.Since(p.asked) < e.stallAfter:
 			continue
 		}
-		if err != nil {
-			return "", err
-		}
-		_, werr := f.Write(body)
-		if cerr := f.Close(); werr == nil {
-			werr = cerr
-		}
-		return p, werr
+		p.asked = time.Now()
+		e.broadcast(&protocol.Message{Need: &protocol.Need{ID: id, Indexes: p.missing()}})
 	}
 }
 
-func (e *Engine) handleNeed(ctx context.Context, n *protocol.Need, in transport.Incoming) {
-	if n.From == e.st.DeviceID() {
-		return
-	}
-	e.mu.Lock()
-	out := e.outbox[n.ID]
-	e.mu.Unlock()
-	if out == nil || in.Reply == nil {
-		return
-	}
-	var msgs []*protocol.Message
-	for _, i := range n.Indexes {
-		if i >= 1 && i-1 < len(out.chunks) {
-			msgs = append(msgs, &protocol.Message{Kind: protocol.KindChunk, Chunk: out.chunks[i-1]})
-		}
-	}
-	go func() {
-		for _, m := range msgs {
-			if ctx.Err() != nil {
-				return
-			}
-			in.Reply(m)
-		}
-	}()
+// forget drops an incomplete clip, so that it can start over if it is sent
+// again.
+func (e *Engine) forget(id string) {
+	delete(e.partials, id)
+	delete(e.received, id)
 }
 
-func (e *Engine) requestMissing(ctx context.Context) {
-	for _, s := range e.asm.Sweep(e.opt.StallAfter, 5) {
-		e.log.Debug("requesting missing chunks", "id", s.Env.ID[:8], "missing", len(s.Missing))
-		e.broadcast(ctx, &protocol.Message{Kind: protocol.KindNeed, Need: &protocol.Need{ID: s.Env.ID, Indexes: s.Missing, From: e.st.DeviceID()}})
-	}
-}
-
-// controlPayload is the plaintext of a Control message.
-type controlPayload struct {
-	Type    string          `json:"type"` // "devices"
-	Devices []config.Device `json:"devices"`
-}
-
-func (e *Engine) handleControl(c *protocol.Control) {
-	if c.Origin == e.st.DeviceID() {
-		return
-	}
-	e.clock.Observe(c.Clock)
-	pt, err := e.st.Group().OpenControl(c)
-	if err != nil {
-		return
-	}
-	var p controlPayload
-	if json.Unmarshal(pt, &p) != nil || p.Type != "devices" {
-		return
-	}
-	if n, err := e.st.MergeDevices(p.Devices); err == nil && n > 0 {
-		e.log.Info("learned new devices", "count", n)
-		e.emit(Event{Type: "devices"})
-	}
-}
-
-// AnnounceDevices tells the group about the current device list (after
-// pairing a new device).
-func (e *Engine) AnnounceDevices(ctx context.Context) error {
-	b, err := json.Marshal(controlPayload{Type: "devices", Devices: e.st.Devices()})
-	if err != nil {
-		return err
-	}
-	c := &protocol.Control{Origin: e.st.DeviceID(), Clock: e.clock.Tick()}
-	if err := e.st.Group().SealControl(c, b); err != nil {
-		return err
-	}
-	e.broadcast(ctx, &protocol.Message{Kind: protocol.KindControl, Control: c})
-	e.emit(Event{Type: "devices"})
-	return nil
-}
-
-// RekeyPayload is the plaintext sealed to each remaining device.
-type RekeyPayload struct {
-	Key     []byte          `json:"key"`
-	Epoch   uint32          `json:"epoch"`
-	Devices []config.Device `json:"devices"`
-}
-
-func (e *Engine) handleRekey(r *protocol.Rekey) {
-	if r.To != e.st.DeviceID() || r.Sealed == nil {
-		return
-	}
-	g := e.st.Group()
-	if r.Epoch <= g.Epoch {
-		return
-	}
-	sender, ok := e.st.Device(r.From)
-	if !ok || !bytes.Equal(sender.Pub, r.Sealed.Sender) {
-		e.log.Warn("rekey from unknown device", "from", r.From)
-		return
-	}
-	pt, err := crypto.OpenFrom(e.st.Identity(), r.Sealed, RekeyInfo)
-	if err != nil {
-		return
-	}
-	var p RekeyPayload
-	if json.Unmarshal(pt, &p) != nil || len(p.Key) != crypto.KeySize || p.Epoch != r.Epoch {
-		return
-	}
-	ng := &crypto.GroupKey{Epoch: p.Epoch}
-	copy(ng.Key[:], p.Key)
-	if err := e.st.JoinGroup(ng, p.Devices); err != nil {
-		e.log.Error("rekey: save group", "err", err)
-		return
-	}
-	e.log.Info("group key rotated", "epoch", p.Epoch, "by", sender.Name)
-	e.emit(Event{Type: "devices", Note: "group key rotated"})
-	e.Regroup()
-}
-
-// Rekeys builds the messages for rotating the group key without device
-// `remove`. The caller sends them on the old room and then applies the new
-// key with CommitRekey.
-func (e *Engine) Rekeys(remove string) (*crypto.GroupKey, []config.Device, []*protocol.Message, error) {
-	if remove == e.st.DeviceID() {
-		return nil, nil, nil, errors.New("cannot remove this device; use `leave` instead")
-	}
-	if _, ok := e.st.Device(remove); !ok {
-		return nil, nil, nil, fmt.Errorf("unknown device %q", remove)
-	}
-	old := e.st.Group()
-	ng, err := crypto.NewGroupKey(old.Epoch + 1)
-	if err != nil {
-		return nil, nil, nil, err
-	}
-	var keep []config.Device
-	for _, d := range e.st.Devices() {
-		if d.ID != remove {
-			keep = append(keep, d)
-		}
-	}
-	payload, _ := json.Marshal(RekeyPayload{Key: ng.Key[:], Epoch: ng.Epoch, Devices: keep})
-	clock := e.clock.Tick()
-	var msgs []*protocol.Message
-	for _, d := range keep {
-		if d.ID == e.st.DeviceID() {
-			continue
-		}
-		sealed, err := crypto.SealTo(e.st.Identity(), d.Pub, payload, RekeyInfo)
-		if err != nil {
-			return nil, nil, nil, err
-		}
-		msgs = append(msgs, &protocol.Message{Kind: protocol.KindRekey, Rekey: &protocol.Rekey{
-			To: d.ID, From: e.st.DeviceID(), Epoch: ng.Epoch, Clock: clock, Sealed: sealed}})
-	}
-	return ng, keep, msgs, nil
-}
-
-// SendNow broadcasts on the current transports.
-func (e *Engine) SendNow(ctx context.Context, m *protocol.Message) { e.broadcast(ctx, m) }
-
-// CommitRekey switches this device to the new key.
-func (e *Engine) CommitRekey(ng *crypto.GroupKey, keep []config.Device) error {
-	if err := e.st.JoinGroup(ng, keep); err != nil {
-		return err
-	}
-	e.emit(Event{Type: "devices", Note: "group key rotated"})
-	e.Regroup()
-	return nil
-}
-
-func (e *Engine) record(c store.Clip, remote bool) {
-	if e.opt.History != nil {
-		if err := e.opt.History.Add(c); err != nil {
-			e.log.Warn("history write failed", "err", err)
-		}
-	}
-	cp := c
-	cp.Data = nil
-	e.emit(Event{Type: "clip", Clip: &cp, Remote: remote, Preview: c.Preview(200)})
-}
-
-func (e *Engine) prune() {
-	if e.opt.History == nil {
-		return
-	}
-	s := e.st.Settings()
-	if n, err := e.opt.History.Prune(s.HistoryLimit, s.HistoryTTL.D()); err == nil && n > 0 {
-		e.log.Info("pruned history", "deleted", n)
-	}
-}
-
-// Copy puts a history clip back on the local clipboard.
-func (e *Engine) Copy(id string) error {
-	if e.opt.History == nil {
-		return errors.New("history disabled")
-	}
-	c, err := e.opt.History.Get(id)
-	if err != nil {
-		return err
-	}
-	return e.apply(c)
-}
-
-// Pause stops sending local clips.
-func (e *Engine) Pause(p bool) { e.w.Pause(p); e.emit(Event{Type: "status"}) }
-
-// Subscribe returns a channel of events and a cancel function.
-func (e *Engine) Subscribe() (<-chan Event, func()) {
-	ch := make(chan Event, 32)
-	e.mu.Lock()
-	e.subs[ch] = struct{}{}
-	e.mu.Unlock()
-	return ch, func() {
-		e.mu.Lock()
-		delete(e.subs, ch)
-		e.mu.Unlock()
-	}
-}
-
-func (e *Engine) emit(ev Event) {
+// AnnounceDevices sends the group this device's list of its members.
+func (e *Engine) AnnounceDevices() {
+	roster, _ := json.Marshal(e.state.Group().Devices)
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	e.broadcast(&protocol.Message{Roster: e.key.SealRoster(roster)})
+	e.emit("info", "device list changed")
+}
+
+func (e *Engine) handleRoster(box []byte) {
+	roster, err := e.key.OpenRoster(box)
+	if err != nil {
+		e.log.Warn("ignoring device list", "err", err)
+		return
+	}
+	var devices []config.Device
+	if err := json.Unmarshal(roster, &devices); err != nil {
+		e.log.Warn("ignoring device list", "err", err)
+		return
+	}
+	changed, err := e.state.AddDevices(devices...)
+	if err != nil {
+		e.log.Error("cannot save the device list", "err", err)
+	}
+	if changed {
+		e.emit("info", "device list changed")
+	}
+}
+
+const rekeyContext = "clipsync rekey"
+
+// RemoveDevice moves everyone but the given device to a new group key, so it
+// can't read anything sent from now on. deliver must get the messages it is
+// given to the relay, which keeps them for devices that are offline.
+func (e *Engine) RemoveDevice(id string, deliver func([]*protocol.Message) error) error {
+	g := e.state.Group()
+	if id == e.state.DeviceID() {
+		return errors.New("cannot remove this device; use leave instead")
+	}
+	keep := slices.DeleteFunc(slices.Clone(g.Devices), func(d config.Device) bool { return d.ID == id })
+	if len(keep) == len(g.Devices) {
+		return fmt.Errorf("no device with ID %q", id)
+	}
+	next := config.Group{Key: crypto.NewGroupKey(), Epoch: g.Epoch + 1, Devices: keep}
+	payload, _ := json.Marshal(next)
+	var msgs []*protocol.Message
+	for _, d := range keep {
+		if d.ID == e.state.DeviceID() {
+			continue
+		}
+		box, err := crypto.SealTo(e.state.Identity, d.Pub, payload, rekeyContext)
+		if err != nil {
+			return fmt.Errorf("encrypt the new key for %s: %w", d.Name, err)
+		}
+		msgs = append(msgs, &protocol.Message{Rekey: box})
+	}
+	if err := deliver(msgs); err != nil {
+		return err
+	}
+	e.mu.Lock()
+	for _, m := range msgs {
+		e.broadcast(m)
+	}
+	e.mu.Unlock()
+	time.Sleep(300 * time.Millisecond) // let LAN peers get it before we hang up
+	return e.changeGroup(next)
+}
+
+func (e *Engine) changeGroup(g config.Group) error {
+	if err := e.state.JoinGroup(g); err != nil {
+		return err
+	}
+	e.log.Info("group key rotated", "epoch", g.Epoch)
+	e.Regroup()
+	return nil
+}
+
+func (e *Engine) handleRekey(box []byte) {
+	sender, payload, err := crypto.OpenFrom(e.state.Identity, box, rekeyContext)
+	if err != nil {
+		return // for another device
+	}
+	current := e.state.Group()
+	var next config.Group
+	if err := json.Unmarshal(payload, &next); err != nil {
+		e.log.Warn("ignoring new group key", "err", err)
+		return
+	}
+	// The epoch keeps the relay from replaying a key that a since removed
+	// device knows.
+	if next.Epoch <= current.Epoch || !slices.ContainsFunc(current.Devices, func(d config.Device) bool { return bytes.Equal(d.Pub, sender) }) {
+		return
+	}
+	if err := e.changeGroup(next); err != nil {
+		e.log.Error("cannot save the new group key", "err", err)
+	}
+}
+
+// record adds a clip to the history and reports whether it wasn't there yet.
+func (e *Engine) record(event string, c *protocol.Clip, data []byte) bool {
+	clip := store.Clip{ID: c.ID, Origin: c.Origin, Clock: c.Clock, Type: c.Type, Created: time.UnixMilli(c.Sent), Data: data}
+	added, err := e.history.Add(clip)
+	if err != nil {
+		e.log.Error("cannot save clip to history", "err", err)
+	} else if !added {
+		return false
+	}
+	e.emit(event, clip.Preview(200))
+	return true
+}
+
+func (e *Engine) housekeep() {
+	// Duplicates usually arrive within seconds, over another transport. The
+	// history catches the rest.
+	for id := range e.received {
+		if e.partials[id] == nil {
+			delete(e.received, id)
+		}
+	}
+	s := e.state.Settings()
+	var cutoff time.Time
+	if s.HistoryDays > 0 {
+		cutoff = time.Now().AddDate(0, 0, -int(s.HistoryDays))
+	}
+	if err := e.history.Prune(s.HistoryLimit, cutoff); err != nil {
+		e.log.Error("cannot prune history", "err", err)
+	}
+}
+
+// Copy puts a clip from history back on the clipboard, or saves it again if it
+// is a file. id may be a prefix.
+func (e *Engine) Copy(id string) error {
+	c, err := e.history.Get(id)
+	if err != nil {
+		return err
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if c.Type == protocol.File {
+		return e.saveFile(c.Data)
+	}
+	e.sendCopied() // or it would be lost
+	return e.watcher.write(clipboard.Content{Type: c.Type, Data: c.Data})
+}
+
+// Pause stops or resumes sending what the user copies.
+func (e *Engine) Pause(paused bool) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.paused = paused
+}
+
+// Event is something worth showing the user.
+type Event struct {
+	Type string `json:"type"` // "sent", "received" or "info"
+	Text string `json:"text"`
+}
+
+// Subscribe returns a channel of events, and a function to stop them. Events
+// are dropped if nobody is reading.
+func (e *Engine) Subscribe() (events <-chan Event, cancel func()) {
+	ch := make(chan Event, 32)
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.subs[ch] = true
+	return ch, func() {
+		e.mu.Lock()
+		defer e.mu.Unlock()
+		delete(e.subs, ch)
+	}
+}
+
+func (e *Engine) emit(typ, text string) {
 	for ch := range e.subs {
 		select {
-		case ch <- ev:
+		case ch <- Event{typ, text}:
 		default:
 		}
 	}
 }
 
-// Latest returns the stamp of the clip currently on the clipboard.
-func (e *Engine) Latest() protocol.Stamp { e.mu.Lock(); defer e.mu.Unlock(); return e.latest }
-
-// TransportStatus describes one transport.
-type TransportStatus struct {
-	Name      string `json:"name"`
-	Connected bool   `json:"connected"`
-}
-
-// Status is a snapshot for the local API.
+// Status is a snapshot of the engine.
 type Status struct {
-	Device     string                  `json:"device"`
-	Name       string                  `json:"name"`
-	Paused     bool                    `json:"paused"`
-	Epoch      uint32                  `json:"epoch"`
-	Clock      uint64                  `json:"clock"`
-	Devices    int                     `json:"devices"`
-	Transports []TransportStatus       `json:"transports"`
-	Skipped    int64                   `json:"skipped"`
-	Pending    int                     `json:"pending_chunks"`
-	Latency    map[string]LatencyStats `json:"latency"`
+	Paused     bool            `json:"paused"`
+	Skipped    int             `json:"skipped"`    // clips the filter kept back
+	Transports map[string]bool `json:"transports"` // whether each is connected
 }
 
-// Status returns the engine state.
+// Status returns the current status.
 func (e *Engine) Status() Status {
 	e.mu.Lock()
-	ts := slices.Clone(e.ts)
-	lat := map[string]LatencyStats{}
-	for k, v := range e.lat {
-		lat[k] = v.stats()
-	}
-	e.mu.Unlock()
-	s := Status{
-		Device: e.st.DeviceID(), Name: e.st.Name(), Paused: e.w.Paused(), Epoch: e.st.Group().Epoch,
-		Clock: e.clock.Now(), Devices: len(e.st.Devices()), Skipped: e.w.Skipped(), Pending: e.asm.Pending(), Latency: lat,
-	}
-	for _, t := range ts {
-		s.Transports = append(s.Transports, TransportStatus{Name: t.Name(), Connected: t.Connected()})
+	defer e.mu.Unlock()
+	s := Status{Paused: e.paused, Skipped: e.skipped, Transports: map[string]bool{}}
+	for _, t := range e.transports {
+		s.Transports[t.Name()] = t.Connected()
 	}
 	return s
-}
-
-// latency keeps a window of end-to-end sync times per transport. Values
-// depend on device clocks agreeing, which NTP usually gets within a few ms.
-type latency struct{ samples []time.Duration }
-
-// LatencyStats summarises the window.
-type LatencyStats struct {
-	Count int     `json:"count"`
-	P50   float64 `json:"p50_ms"`
-	P95   float64 `json:"p95_ms"`
-}
-
-func (e *Engine) observeLatency(via string, sent int64) {
-	if sent <= 0 {
-		return
-	}
-	d := time.Since(time.UnixMilli(sent))
-	if d < 0 {
-		d = 0
-	}
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	l := e.lat[via]
-	if l == nil {
-		l = &latency{}
-		e.lat[via] = l
-	}
-	l.samples = append(l.samples, d)
-	if len(l.samples) > 200 {
-		l.samples = l.samples[1:]
-	}
-}
-
-func (l *latency) stats() LatencyStats {
-	s := slices.Clone(l.samples)
-	sort.Slice(s, func(i, j int) bool { return s[i] < s[j] })
-	if len(s) == 0 {
-		return LatencyStats{}
-	}
-	ms := func(d time.Duration) float64 { return float64(d.Microseconds()) / 1000 }
-	return LatencyStats{Count: len(s), P50: ms(s[len(s)/2]), P95: ms(s[(len(s)*95)/100])}
 }

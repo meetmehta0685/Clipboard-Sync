@@ -3,10 +3,9 @@ package hub
 import (
 	"context"
 	"fmt"
-	"io"
 	"log/slog"
 	"net/http/httptest"
-	"strings"
+	"slices"
 	"testing"
 	"time"
 
@@ -14,178 +13,256 @@ import (
 	"github.com/meetmehta0685/Clipboard-Sync/internal/transport/relay"
 )
 
-const testRoom = "0123456789abcdef0123456789abcdef"
+const (
+	roomA = "0123456789abcdef0123456789abcdef"
+	roomB = "f123456789abcdef0123456789abcdef"
+)
 
-var token = []byte("0123456789abcdef-token")
-
-func server(t *testing.T) (string, *Hub) {
-	t.Helper()
-	h := New(DefaultConfig(), slog.New(slog.NewTextHandler(io.Discard, nil)))
+func serve(t *testing.T, limits Limits) (*Hub, string) {
+	h := New(limits, slog.New(slog.DiscardHandler))
 	srv := httptest.NewServer(h)
 	t.Cleanup(srv.Close)
-	return "ws" + strings.TrimPrefix(srv.URL, "http"), h
+	return h, srv.URL
 }
 
-func dial(t *testing.T, url string, hello *protocol.Hello) *relay.Conn {
+var roomy = Limits{RoomMessages: 50, RoomBytes: 1 << 20, TotalBytes: 1 << 20}
+
+type conn struct {
+	*relay.Conn
+	t *testing.T
+}
+
+// dial joins a room and returns what was replayed, up to and including Ready.
+func dial(t *testing.T, url string, hello protocol.Hello) (conn, []*protocol.Message) {
 	t.Helper()
-	c, err := relay.Dial(context.Background(), url, hello)
+	c, err := relay.Dial(t.Context(), url, &hello)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { c.Close() })
-	return c
+	conn := conn{c, t}
+	var replay []*protocol.Message
+	for {
+		m := conn.recv()
+		replay = append(replay, m)
+		if m.Ready {
+			return conn, replay
+		}
+	}
 }
 
-func recv(t *testing.T, c *relay.Conn) *protocol.Message {
-	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+func (c conn) recv() *protocol.Message {
+	c.t.Helper()
+	ctx, cancel := context.WithTimeout(c.t.Context(), 5*time.Second)
 	defer cancel()
 	m, err := c.Recv(ctx)
 	if err != nil {
-		t.Fatal(err)
+		c.t.Fatal(err)
 	}
 	return m
 }
 
-func clip(id string, clock uint64) *protocol.Message {
-	return &protocol.Message{Kind: protocol.KindClip, Clip: &protocol.Envelope{ID: id, Clock: clock, Chunks: 2, Payload: []byte("ct")}}
+func (c conn) send(m *protocol.Message) {
+	c.t.Helper()
+	if err := c.Send(c.t.Context(), m); err != nil {
+		c.t.Fatal(err)
+	}
 }
 
-func TestBroadcastAndCatchUp(t *testing.T) {
-	url, _ := server(t)
-	ctx := context.Background()
+// clip is a message for a clip with the given number of chunks.
+func clip(id string, chunks int64) *protocol.Message {
+	return &protocol.Message{Clip: &protocol.Clip{ID: id, Size: chunks * protocol.ChunkSize, Payload: []byte("sealed")}}
+}
 
-	a := dial(t, url, &protocol.Hello{Room: testRoom, Token: token, Device: "a"})
-	if m := recv(t, a); m.Kind != protocol.KindReady || m.Gen == "" {
-		t.Fatalf("want ready with generation, got %+v", m)
-	}
-	b := dial(t, url, &protocol.Hello{Room: testRoom, Token: token, Device: "b"})
-	gen := recv(t, b).Gen
+func chunk(id string, index int) *protocol.Message {
+	return &protocol.Message{Chunk: &protocol.Chunk{ID: id, Index: index, Payload: []byte{byte(index)}}}
+}
 
-	_ = a.Send(ctx, clip("c1", 1))
-	_ = a.Send(ctx, &protocol.Message{Kind: protocol.KindChunk, Chunk: &protocol.Chunk{ID: "c1", Index: 1, Payload: []byte("x")}})
-	m := recv(t, b)
-	if m.Kind != protocol.KindClip || m.Clip.ID != "c1" || m.Seq != 1 || m.Gen != gen {
-		t.Fatalf("live delivery: %+v", m)
+// clips lists the IDs of the clips in a replay.
+func clips(replay []*protocol.Message) (ids []string) {
+	for _, m := range replay {
+		if m.Clip != nil {
+			ids = append(ids, m.Clip.ID)
+		}
 	}
-	recv(t, b) // chunk
+	return ids
+}
+
+func TestForwardAckAndReplay(t *testing.T) {
+	_, url := serve(t, roomy)
+	a, replay := dial(t, url, protocol.Hello{Room: roomA})
+	if len(replay) != 1 || replay[0].Gen == "" {
+		t.Fatalf("a new room replayed %+v", replay)
+	}
+	gen := replay[0].Gen
+	b, _ := dial(t, url, protocol.Hello{Room: roomA})
+	stranger, _ := dial(t, url, protocol.Hello{Room: roomB})
+
+	a.send(clip("one", 2))
+	if m := b.recv(); m.Clip == nil || m.Clip.ID != "one" || m.Seq != 1 || m.Gen != gen {
+		t.Fatalf("live: %+v", m)
+	}
+	a.send(chunk("one", 1))
+	if m := b.recv(); m.Chunk == nil || m.Chunk.Index != 1 {
+		t.Fatalf("live chunk: %+v", m)
+	}
+	if m := a.recv(); m.Ack != "one" || m.Seq != 1 || m.Gen != gen {
+		t.Fatalf("ack: %+v", m)
+	}
+	a.send(clip("two", 1))
+	b.recv()
+
+	_, replay = dial(t, url, protocol.Hello{Room: roomA, Gen: gen, Since: 1})
+	if got := clips(replay); !slices.Equal(got, []string{"two"}) {
+		t.Errorf("resumed with %v", got)
+	}
+	_, replay = dial(t, url, protocol.Hello{Room: roomA})
+	if got := clips(replay); !slices.Equal(got, []string{"one", "two"}) || replay[1].Chunk == nil {
+		t.Errorf("started with %v", got)
+	}
+	// A cursor from before the relay restarted means nothing now.
+	_, replay = dial(t, url, protocol.Hello{Room: roomA, Gen: "other", Since: 99})
+	if got := clips(replay); len(got) != 2 {
+		t.Errorf("after a restart: %v", got)
+	}
+
+	stranger.send(clip("elsewhere", 1))
+	if m := stranger.recv(); m.Ack != "elsewhere" || m.Seq != 1 {
+		t.Errorf("rooms are mixed up: %+v", m)
+	}
+}
+
+func TestResentClip(t *testing.T) {
+	_, url := serve(t, roomy)
+	a, _ := dial(t, url, protocol.Hello{Room: roomA})
+	b, _ := dial(t, url, protocol.Hello{Room: roomA})
+	// The connection breaks before the last chunk, so everything is resent.
+	a.send(clip("one", 3))
+	a.send(chunk("one", 1))
+	a.send(clip("one", 3))
+	a.send(chunk("one", 1))
+	a.send(chunk("one", 2))
+	a.send(chunk("one", 3)) // there is no such chunk
+	// The acknowledgement got lost.
+	a.send(clip("one", 3))
+	for range 2 {
+		if m := a.recv(); m.Ack != "one" || m.Seq != 1 {
+			t.Fatalf("ack: %+v", m)
+		}
+	}
+	a.send(clip("two", 1))
+	for _, want := range []string{"clip one", "chunk 1", "chunk 2", "clip two"} {
+		m, got := b.recv(), ""
+		if m.Clip != nil {
+			got = "clip " + m.Clip.ID
+		} else if m.Chunk != nil {
+			got = fmt.Sprint("chunk ", m.Chunk.Index)
+		}
+		if got != want {
+			t.Fatalf("got %q, want %q", got, want)
+		}
+	}
+}
+
+func TestNeedIsAnsweredFromStorageFirst(t *testing.T) {
+	_, url := serve(t, roomy)
+	a, _ := dial(t, url, protocol.Hello{Room: roomA})
+	b, _ := dial(t, url, protocol.Hello{Room: roomA})
+	a.send(clip("one", 3))
+	a.send(chunk("one", 1))
+	b.recv()
+	b.recv()
+	b.send(&protocol.Message{Need: &protocol.Need{ID: "one", Indexes: []int{1, 2}}})
+	if m := b.recv(); m.Chunk == nil || m.Chunk.Index != 1 {
+		t.Fatalf("from storage: %+v", m)
+	}
+	if m := a.recv(); m.Need == nil || !slices.Equal(m.Need.Indexes, []int{2}) {
+		t.Fatalf("passed on: %+v", m)
+	}
+}
+
+func TestLimits(t *testing.T) {
+	h, url := serve(t, Limits{RoomMessages: 3, RoomBytes: 2000, TotalBytes: 3000})
+	check := func() {
+		t.Helper()
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		total := 0
+		for _, rm := range h.rooms {
+			size := 0
+			for _, m := range rm.stored {
+				n := len(m.frame)
+				for _, c := range m.chunks {
+					n += len(c)
+				}
+				if n != m.bytes {
+					t.Fatalf("a message of %d bytes counts as %d", n, m.bytes)
+				}
+				size += n
+			}
+			if size != rm.bytes || size > 2000 || len(rm.stored) > 3 {
+				t.Fatalf("room holds %d messages, %d bytes, counted as %d", len(rm.stored), size, rm.bytes)
+			}
+			total += size
+		}
+		if total != h.bytes || total > 3000 {
+			t.Fatalf("hub holds %d bytes, counted as %d", total, h.bytes)
+		}
+	}
+	a, _ := dial(t, url, protocol.Hello{Room: roomA})
+	b, _ := dial(t, url, protocol.Hello{Room: roomB})
+	big := &protocol.Message{Chunk: &protocol.Chunk{Index: 1, Payload: make([]byte, 900)}}
+	for i := range 20 {
+		for _, c := range []conn{a, b} {
+			big.Chunk.ID = fmt.Sprint("clip", i)
+			c.send(clip(big.Chunk.ID, 2))
+			c.send(big)
+			c.send(clip(big.Chunk.ID+"+", 1))
+			for c.recv().Ack != big.Chunk.ID+"+" {
+			}
+			check()
+		}
+	}
+}
+
+func TestRejectsBadHello(t *testing.T) {
+	_, url := serve(t, roomy)
+	for _, name := range []string{"", "short", roomA + "0", "../" + roomA[3:]} {
+		c, err := relay.Dial(t.Context(), url, &protocol.Hello{Room: name})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if m, err := c.Recv(t.Context()); err == nil {
+			t.Errorf("joined room %q: %+v", name, m)
+		}
+	}
+}
+
+func TestEmptyRoomsAreForgotten(t *testing.T) {
+	h, url := serve(t, roomy)
+	rooms := func() int {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		return len(h.rooms)
+	}
+	a, _ := dial(t, url, protocol.Hello{Room: roomA})
+	b, _ := dial(t, url, protocol.Hello{Room: roomB})
+	b.send(clip("kept", 1))
+	b.recv()
+	a.Close()
 	b.Close()
-
-	// While b is offline, a device whose Lamport clock is *behind* sends a
-	// clip. A clock-based cursor would skip it; the sequence cursor doesn't.
-	_ = a.Send(ctx, clip("c2", 50))
-	_ = a.Send(ctx, clip("c3", 2))
-	time.Sleep(50 * time.Millisecond)
-
-	b2 := dial(t, url, &protocol.Hello{Room: testRoom, Token: token, Device: "b", Gen: gen, Since: 1})
-	got := []string{}
-	for {
-		m := recv(t, b2)
-		if m.Kind == protocol.KindReady {
-			break
-		}
-		got = append(got, m.Clip.ID)
-	}
-	if strings.Join(got, ",") != "c2,c3" {
-		t.Fatalf("replay = %v, want c2,c3", got)
-	}
-
-	// A cursor from an older relay generation replays everything stored.
-	b3 := dial(t, url, &protocol.Hello{Room: testRoom, Token: token, Device: "b", Gen: "stale", Since: 99})
-	m = recv(t, b3)
-	if m.Kind != protocol.KindClip || m.Clip.ID != "c1" {
-		t.Fatalf("stale generation should replay from the start, got %+v", m)
-	}
-	if m := recv(t, b3); m.Kind != protocol.KindChunk {
-		t.Fatalf("stored chunk should follow its clip, got %v", m.Kind)
-	}
-}
-
-func TestWrongTokenRejected(t *testing.T) {
-	url, _ := server(t)
-	dial(t, url, &protocol.Hello{Room: testRoom, Token: token, Device: "a"})
-	time.Sleep(20 * time.Millisecond)
-	bad := dial(t, url, &protocol.Hello{Room: testRoom, Token: []byte("someone-elses-token"), Device: "x"})
-	m := recv(t, bad)
-	if m.Kind != protocol.KindError || !strings.Contains(m.Error, "token") {
-		t.Fatalf("want token error, got %+v", m)
-	}
-}
-
-func TestNeedAnsweredFromStorage(t *testing.T) {
-	url, _ := server(t)
-	ctx := context.Background()
-	a := dial(t, url, &protocol.Hello{Room: testRoom, Token: token, Device: "a"})
-	recv(t, a)
-	_ = a.Send(ctx, clip("big", 1))
-	_ = a.Send(ctx, &protocol.Message{Kind: protocol.KindChunk, Chunk: &protocol.Chunk{ID: "big", Index: 1, Payload: []byte("one")}})
-	time.Sleep(50 * time.Millisecond)
-
-	b := dial(t, url, &protocol.Hello{Room: testRoom, Token: token, Device: "b", Gen: "x", Since: 0})
-	for recv(t, b).Kind != protocol.KindReady {
-	}
-	_ = b.Send(ctx, &protocol.Message{Kind: protocol.KindNeed, Need: &protocol.Need{ID: "big", Indexes: []int{1}, From: "b"}})
-	m := recv(t, b)
-	if m.Kind != protocol.KindChunk || string(m.Chunk.Payload) != "one" {
-		t.Fatalf("relay should answer need from storage, got %+v", m)
-	}
-}
-
-func TestPairRoomLimits(t *testing.T) {
-	url, _ := server(t)
-	pr := "pair-" + testRoom
-	a := dial(t, url, &protocol.Hello{Room: pr, Pair: true})
-	recv(t, a)
-	dial(t, url, &protocol.Hello{Room: pr, Pair: true})
-	time.Sleep(20 * time.Millisecond)
-	c := dial(t, url, &protocol.Hello{Room: pr, Pair: true})
-	if m := recv(t, c); m.Kind != protocol.KindError {
-		t.Fatalf("third member should be rejected, got %+v", m)
-	}
-}
-
-func TestHistoryBounded(t *testing.T) {
-	cfg := DefaultConfig()
-	cfg.RoomHistory = 3
-	h := New(cfg, slog.New(slog.NewTextHandler(io.Discard, nil)))
-	srv := httptest.NewServer(h)
-	defer srv.Close()
-	url := "ws" + strings.TrimPrefix(srv.URL, "http")
-	a := dial(t, url, &protocol.Hello{Room: testRoom, Token: token, Device: "a"})
-	recv(t, a)
-	for i := range 10 {
-		_ = a.Send(context.Background(), clip(string(rune('a'+i)), uint64(i)))
-	}
-	time.Sleep(50 * time.Millisecond)
-	b := dial(t, url, &protocol.Hello{Room: testRoom, Token: token, Device: "b"})
-	n := 0
-	for recv(t, b).Kind != protocol.KindReady {
-		n++
-	}
-	if n != 3 {
-		t.Fatalf("replayed %d, want 3", n)
-	}
-}
-
-// Rooms are free to create, so storage is capped across all of them.
-func TestGlobalStorageCap(t *testing.T) {
-	cfg := DefaultConfig()
-	cfg.TotalBytes = 4 << 10
-	h := New(cfg, slog.New(slog.NewTextHandler(io.Discard, nil)))
-	srv := httptest.NewServer(h)
-	defer srv.Close()
-	url := "ws" + strings.TrimPrefix(srv.URL, "http")
-	big := make([]byte, 1500)
-	for r := range 5 {
-		room := strings.Repeat(string(rune('a'+r)), 32)
-		c := dial(t, url, &protocol.Hello{Room: room, Token: token, Device: "x"})
-		recv(t, c)
-		for i := range 3 {
-			_ = c.Send(context.Background(), &protocol.Message{Kind: protocol.KindClip, Clip: &protocol.Envelope{ID: fmt.Sprint(r, i), Chunks: 1, Payload: big}})
+	for deadline := time.Now().Add(5 * time.Second); rooms() != 1; time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("%d rooms left", rooms())
 		}
 	}
-	time.Sleep(100 * time.Millisecond)
-	if got := h.Stats().Stored; got > cfg.TotalBytes || got == 0 {
-		t.Fatalf("stored %d bytes, cap %d", got, cfg.TotalBytes)
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for _, rm := range h.rooms {
+		rm.emptied = time.Now().Add(-roomLifetime - time.Hour)
+	}
+	h.sweep()
+	if len(h.rooms) != 0 || h.bytes != 0 {
+		t.Fatalf("%d rooms, %d bytes left", len(h.rooms), h.bytes)
 	}
 }

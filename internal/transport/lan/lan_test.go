@@ -3,8 +3,9 @@ package lan
 import (
 	"bytes"
 	"context"
-	"io"
+	"crypto/ecdh"
 	"log/slog"
+	"net"
 	"testing"
 	"time"
 
@@ -13,113 +14,142 @@ import (
 	"github.com/meetmehta0685/Clipboard-Sync/internal/transport"
 )
 
-func keys(t *testing.T) Keys {
-	id, err := crypto.NewIdentity()
-	if err != nil {
-		t.Fatal(err)
-	}
-	return Keys{Private: id.Bytes(), Public: id.Public()}
-}
-
-type node struct {
-	t     *Transport
+type device struct {
+	*Transport
+	addr  string
 	inbox chan transport.Incoming
 }
 
-func start(t *testing.T, ctx context.Context, id string, k Keys, room string, peers func() []Peer) *node {
-	tr := New(Options{DeviceID: id, Keys: k, Room: room, Peers: peers, Port: 0,
-		Log: slog.New(slog.NewTextHandler(io.Discard, nil))})
-	n := &node{t: tr, inbox: make(chan transport.Incoming, 64)}
-	go tr.Run(ctx, n.inbox)
-	tr.Addr()
-	return n
+type identities map[string]*ecdh.PrivateKey
+
+// start serves a device on localhost. trusted is its device list.
+func start(t *testing.T, id, room string, trusted identities) device {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := device{addr: ln.Addr().String(), inbox: make(chan transport.Incoming, 16)}
+	d.Transport = New(Options{DeviceID: id, Identity: trusted[id], Room: room, Log: slog.New(slog.DiscardHandler), PeerKey: func(id string) []byte {
+		if k := trusted[id]; k != nil {
+			return k.PublicKey().Bytes()
+		}
+		return nil
+	}})
+	go d.serve(t.Context(), ln, d.inbox)
+	return d
 }
 
-func wait(t *testing.T, f func() bool) {
+// discover tells d about other, as mDNS would.
+func (d device) discover(other device) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.addrs[other.DeviceID] = other.addr
+}
+
+func (d device) waitConnected(t *testing.T) {
 	t.Helper()
-	for i := 0; i < 300; i++ {
-		if f() {
+	for deadline := time.Now().Add(5 * time.Second); !d.Connected(); time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("not connected")
+		}
+	}
+}
+
+func TestExchange(t *testing.T) {
+	ids := identities{"a": crypto.NewIdentity(), "b": crypto.NewIdentity()}
+	a, b := start(t, "a", "room", ids), start(t, "b", "room", ids)
+	a.discover(b)
+	b.discover(a)
+	a.waitConnected(t)
+	b.waitConnected(t)
+
+	payload := bytes.Repeat([]byte("0123456789"), protocol.ChunkSize/10) // several Noise records
+	a.Send(&protocol.Message{Chunk: &protocol.Chunk{ID: "big", Index: 1, Payload: payload}})
+	in := <-b.inbox
+	if in.Msg.Chunk == nil || !bytes.Equal(in.Msg.Chunk.Payload, payload) || in.Via != "lan" {
+		t.Fatal("the chunk got damaged")
+	}
+	in.Reply(&protocol.Message{Need: &protocol.Need{ID: "big"}})
+	if in := <-a.inbox; in.Msg.Need == nil {
+		t.Fatalf("got %+v", in.Msg)
+	}
+	for _, d := range []device{a, b} {
+		d.mu.Lock()
+		if len(d.peers) != 1 {
+			t.Errorf("%s has %d connections", d.DeviceID, len(d.peers))
+		}
+		d.mu.Unlock()
+	}
+}
+
+func TestReconnects(t *testing.T) {
+	ids := identities{"a": crypto.NewIdentity(), "b": crypto.NewIdentity()}
+	a, b := start(t, "a", "room", ids), start(t, "b", "room", ids)
+	a.discover(b)
+	a.waitConnected(t)
+	b.waitConnected(t)
+	b.mu.Lock()
+	old := b.peers["a"]
+	b.mu.Unlock()
+	old.conn.Close()
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+		b.mu.Lock()
+		p := b.peers["a"]
+		b.mu.Unlock()
+		if p != nil && p != old {
 			return
 		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	t.Fatal("timed out")
-}
-
-func TestPeersConnectAndExchange(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	ka, kb := keys(t), keys(t)
-	peers := func() []Peer { return []Peer{{"a", ka.Public}, {"b", kb.Public}} }
-	a := start(t, ctx, "a", ka, "room1", peers)
-	b := start(t, ctx, "b", kb, "room1", peers)
-	a.t.AddPeerAddr("b", b.t.Addr()) // "a" < "b", so a dials
-	wait(t, func() bool { return a.t.Connected() && b.t.Connected() })
-
-	// A frame bigger than one Noise record (64 KiB) exercises splitting.
-	big := bytes.Repeat([]byte("z"), 300<<10)
-	a.t.Send(ctx, &protocol.Message{Kind: protocol.KindClip, Clip: &protocol.Envelope{ID: "1", Payload: big}})
-	select {
-	case in := <-b.inbox:
-		if in.Via != "lan" || !bytes.Equal(in.Msg.Clip.Payload, big) {
-			t.Fatal("payload corrupted")
+		if time.Now().After(deadline) {
+			t.Fatal("did not reconnect")
 		}
-		in.Reply(&protocol.Message{Kind: protocol.KindNeed, Need: &protocol.Need{ID: "1"}})
-	case <-time.After(3 * time.Second):
-		t.Fatal("b did not receive")
 	}
-	select {
-	case in := <-a.inbox:
-		if in.Msg.Kind != protocol.KindNeed {
-			t.Fatal("wrong reply")
+}
+
+func TestRejectsOutsiders(t *testing.T) {
+	ids := identities{"a": crypto.NewIdentity(), "b": crypto.NewIdentity()}
+	b := start(t, "b", "room", ids)
+	bKey := ids["b"].PublicKey().Bytes()
+	try := func(identity *ecdh.PrivateKey, id, room string) error {
+		raw, err := net.Dial("tcp", b.addr)
+		if err != nil {
+			t.Fatal(err)
 		}
-	case <-time.After(3 * time.Second):
-		t.Fatal("reply not received")
+		defer raw.Close()
+		_, err = handshake(raw, identity, id, room, bKey, func(string, []byte) bool { return true })
+		return err
+	}
+	if err := try(ids["a"], "a", "room"); err != nil {
+		t.Fatal("rejected a member:", err)
+	}
+	if try(crypto.NewIdentity(), "a", "room") == nil {
+		t.Error("accepted a stranger that says it is a")
+	}
+	if try(crypto.NewIdentity(), "c", "room") == nil {
+		t.Error("accepted an unknown device")
+	}
+	if try(ids["a"], "a", "old room") == nil {
+		t.Error("accepted a device with an old group key")
+	}
+	if try(ids["b"], "b", "room") == nil {
+		t.Error("connected to itself")
 	}
 }
 
-func TestOutsiderRejected(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	ka, kb, kEvil := keys(t), keys(t), keys(t)
-	members := func() []Peer { return []Peer{{"a", ka.Public}, {"b", kb.Public}} }
-	b := start(t, ctx, "b", kb, "room1", members)
-
-	// "a" is in b's list, but the dialer holds a different key.
-	evil := start(t, ctx, "a", kEvil, "room1", func() []Peer { return []Peer{{"a", kEvil.Public}, {"b", kb.Public}} })
-	evil.t.AddPeerAddr("b", b.t.Addr())
-	time.Sleep(1500 * time.Millisecond)
-	if b.t.Connected() {
-		t.Fatal("device with an unknown key was accepted")
+func TestServeStops(t *testing.T) {
+	ids := identities{"a": crypto.NewIdentity()}
+	tr := New(Options{DeviceID: "a", Identity: ids["a"], Log: slog.New(slog.DiscardHandler)})
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
 	}
-}
-
-func TestOldEpochRejected(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	ka, kb := keys(t), keys(t)
-	peers := func() []Peer { return []Peer{{"a", ka.Public}, {"b", kb.Public}} }
-	b := start(t, ctx, "b", kb, "room-epoch-2", peers)
-	a := start(t, ctx, "a", ka, "room-epoch-1", peers) // prologue mismatch
-	a.t.AddPeerAddr("b", b.t.Addr())
-	time.Sleep(1500 * time.Millisecond)
-	if a.t.Connected() || b.t.Connected() {
-		t.Fatal("handshake across key epochs succeeded")
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error)
+	go func() { done <- tr.serve(ctx, ln, nil) }()
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("still serving")
 	}
-}
-
-// While a dial is in flight the peer must not count as connected, and
-// sending must not touch the half-open slot (this used to panic).
-func TestSendDuringSlowDial(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	ka, kb := keys(t), keys(t)
-	peers := func() []Peer { return []Peer{{"a", ka.Public}, {"b", kb.Public}} }
-	a := start(t, ctx, "a", ka, "room1", peers)
-	a.t.AddPeerAddr("b", "10.255.255.1:9") // unroutable: the dial hangs until timeout
-	time.Sleep(1300 * time.Millisecond)    // let the dial loop start dialing
-	if a.t.Connected() {
-		t.Fatal("reported connected while only dialing")
-	}
-	a.t.Send(ctx, &protocol.Message{Kind: protocol.KindNeed, Need: &protocol.Need{ID: "x"}})
 }

@@ -2,63 +2,106 @@ package store
 
 import (
 	"bytes"
-	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
+
+	"github.com/meetmehta0685/Clipboard-Sync/internal/crypto"
+	"github.com/meetmehta0685/Clipboard-Sync/internal/protocol"
 )
 
-func TestHistory(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "h.db")
-	s, err := Open(path, []byte("secret-secret-secret-secret-1234"))
+func TestStore(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "clips.db")
+	key := crypto.NewGroupKey()
+	s, err := Open(path, key)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer s.Close()
-	for i, txt := range []string{"alpha", "Bravo charlie", "delta"} {
-		if err := s.Add(Clip{ID: fmt.Sprintf("id-%d", i), Origin: "a", Clock: uint64(i + 1), Type: "text", Size: int64(len(txt)), Data: []byte(txt)}); err != nil {
-			t.Fatal(err)
+	now := time.UnixMilli(1_700_000_000_000)
+	for i, c := range []Clip{
+		{ID: "AA1", Type: protocol.Text, Data: []byte("The Quick fox")},
+		{ID: "AB2", Type: protocol.Text, Data: []byte("lazy dog")},
+		{ID: "AC3", Type: protocol.File, Data: []byte("quick.txt\x00body")},
+		{ID: "AD4", Type: protocol.Text, Data: []byte("quick again")},
+	} {
+		c.Origin, c.Clock, c.Created = "dev", int64(i+1), now.Add(time.Duration(i)*time.Hour)
+		if added, err := s.Add(c); err != nil || !added {
+			t.Fatal(added, err)
+		}
+		if added, err := s.Add(c); err != nil || added {
+			t.Fatal("added twice", err)
 		}
 	}
-	_ = s.Add(Clip{ID: "id-0", Clock: 99, Type: "text", Data: []byte("dup")}) // ignored
+	ids := func(limit int, search string) (ids []string) {
+		t.Helper()
+		clips, err := s.List(limit, search)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, c := range clips {
+			ids = append(ids, c.ID)
+		}
+		return ids
+	}
+	expect := func(got []string, want ...string) {
+		t.Helper()
+		if !slices.Equal(got, want) {
+			t.Fatalf("got %v, want %v", got, want)
+		}
+	}
+	expect(ids(2, ""), "AD4", "AC3")
+	expect(ids(10, "QUICK"), "AD4", "AA1")
 
-	all, _ := s.List(0, "")
-	if len(all) != 3 || all[0].ID != "id-2" {
-		t.Fatalf("list order wrong: %+v", all)
+	c, err := s.Get("AA")
+	if err != nil || string(c.Data) != "The Quick fox" || !c.Created.Equal(now) || c.Clock != 1 || c.Origin != "dev" {
+		t.Fatalf("got %+v, %v", c, err)
 	}
-	hits, _ := s.List(0, "CHARLIE")
-	if len(hits) != 1 || hits[0].ID != "id-1" {
-		t.Fatalf("search failed: %+v", hits)
+	if _, err := s.Get("zz"); err == nil {
+		t.Fatal("found a clip that isn't there")
 	}
-	if c, _ := s.MaxClock(); c != 3 {
-		t.Fatalf("max clock %d", c)
-	}
-
-	// Contents are encrypted at rest.
-	raw, _ := os.ReadFile(path)
-	wal, _ := os.ReadFile(path + "-wal")
-	if bytes.Contains(append(raw, wal...), []byte("Bravo charlie")) {
-		t.Fatal("plaintext found in database file")
+	if _, err := s.Get("%"); err == nil {
+		t.Fatal("treated the prefix as a pattern")
 	}
 
-	if n, _ := s.Prune(2, 0); n != 1 {
-		t.Fatalf("prune removed %d", n)
+	if err := s.Prune(3, now.Add(90*time.Minute)); err != nil {
+		t.Fatal(err)
 	}
-	time.Sleep(5 * time.Millisecond)
-	if n, _ := s.Prune(0, time.Millisecond); n != 2 {
-		t.Fatalf("ttl prune removed %d", n)
+	expect(ids(10, ""), "AD4", "AC3")
+	if err := s.Prune(0, time.Time{}); err != nil {
+		t.Fatal(err)
 	}
+	expect(ids(10, ""), "AD4", "AC3")
+	s.Close()
+
+	if b, _ := os.ReadFile(path); bytes.Contains(b, []byte("quick again")) {
+		t.Fatal("contents are readable on disk")
+	}
+	if s, err = Open(path, key); err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	expect(ids(10, ""), "AD4", "AC3")
+	if err := s.Clear(); err != nil {
+		t.Fatal(err)
+	}
+	expect(ids(10, ""))
 }
 
-func TestWrongKeySkipsRows(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "h.db")
-	s, _ := Open(path, []byte("key-one"))
-	_ = s.Add(Clip{ID: "x", Type: "text", Data: []byte("hi")})
-	s.Close()
-	s2, _ := Open(path, []byte("key-two"))
-	defer s2.Close()
-	if l, err := s2.List(0, ""); err != nil || len(l) != 0 {
-		t.Fatalf("expected unreadable rows to be skipped, got %v %v", l, err)
+func TestPreview(t *testing.T) {
+	for want, c := range map[string]Clip{
+		"a b":                   {Type: protocol.Text, Data: []byte(" a\n\tb ")},
+		"éé…":                   {Type: protocol.Text, Data: []byte("ééé")},
+		"[file a.txt, 3 bytes]": {Type: protocol.File, Data: []byte("a.txt\x00abc")},
+		"[image, 4 bytes]":      {Type: protocol.Image, Data: []byte("\x89PNG")},
+	} {
+		n := 10
+		if want == "éé…" {
+			n = 2
+		}
+		if got := c.Preview(n); got != want {
+			t.Errorf("got %q, want %q", got, want)
+		}
 	}
 }
