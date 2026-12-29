@@ -186,6 +186,9 @@ func (s *State) Set(key, value string) error {
 			return errors.New("relay must be an http:// or https:// URL")
 		}
 	}
+	if key == "download_dir" && !filepath.IsAbs(next.DownloadDir) {
+		return errors.New("download_dir must be an absolute path") // the daemon runs in another directory
+	}
 	s.file.Settings = next
 	if key == "name" {
 		me := s.self()

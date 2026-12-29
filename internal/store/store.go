@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"strings"
 	"time"
+	"unicode"
 
 	_ "modernc.org/sqlite" // the "sqlite" driver
 
@@ -24,8 +25,18 @@ type Clip struct {
 	Data    []byte
 }
 
-// Preview describes the clip in at most n characters or so.
+// Preview describes the clip in at most n characters or so. They are printable,
+// since a clip could otherwise send commands to the terminal it is listed in.
 func (c Clip) Preview(n int) string {
+	return strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return '\uFFFD'
+		}
+		return r
+	}, c.preview(n))
+}
+
+func (c Clip) preview(n int) string {
 	switch c.Type {
 	case protocol.Text:
 		s := []rune(strings.Join(strings.Fields(string(c.Data)), " "))

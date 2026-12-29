@@ -2,7 +2,18 @@
 // through here.
 const CACHE = "clipsync";
 
-self.addEventListener("install", () => self.skipWaiting());
+self.addEventListener("install", (e) => {
+  self.skipWaiting();
+  // The first page loaded without us, so get what it consists of.
+  e.waitUntil(
+    (async () => {
+      const cache = await caches.open(CACHE);
+      await cache.add("./");
+      const html = await (await cache.match("./")).text();
+      await cache.addAll(html.match(/\.\/assets\/[^"]+/g));
+    })(),
+  );
+});
 self.addEventListener("activate", (e) => e.waitUntil(self.clients.claim()));
 
 self.addEventListener("fetch", (e) => {

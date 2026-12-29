@@ -56,16 +56,17 @@ func TestMissingSecretsAreNotReplaced(t *testing.T) {
 
 func TestSet(t *testing.T) {
 	s := load(t, t.TempDir())
-	for key, value := range map[string]string{"name": "123", "lan": "false", "lan_port": "4000", "history_days": "0", "relay": "https://relay.example/", "download_dir": "/x y"} {
+	downloads := filepath.Join(t.TempDir(), "x y")
+	for key, value := range map[string]string{"name": "123", "lan": "false", "lan_port": "4000", "history_days": "0", "relay": "https://relay.example/", "download_dir": downloads} {
 		if err := s.Set(key, value); err != nil {
 			t.Errorf("%s=%s: %v", key, value, err)
 		}
 	}
 	got := s.Settings()
-	if got.Name != "123" || got.LAN || got.LANPort != 4000 || got.HistoryDays != 0 || got.Relay != "https://relay.example" || got.DownloadDir != "/x y" {
+	if got.Name != "123" || got.LAN || got.LANPort != 4000 || got.HistoryDays != 0 || got.Relay != "https://relay.example" || got.DownloadDir != downloads {
 		t.Errorf("got %+v", got)
 	}
-	for _, bad := range [][2]string{{"nope", "1"}, {"lan", "maybe"}, {"lan_port", "70000"}, {"history_limit", "-1"}, {"relay", "ws://x"}, {"relay", "x"}, {"lan_port", `4000, "name": "x"`}} {
+	for _, bad := range [][2]string{{"nope", "1"}, {"lan", "maybe"}, {"lan_port", "70000"}, {"history_limit", "-1"}, {"relay", "ws://x"}, {"relay", "x"}, {"download_dir", "clips"}, {"lan_port", `4000, "name": "x"`}} {
 		if s.Set(bad[0], bad[1]) == nil {
 			t.Errorf("accepted %s=%s", bad[0], bad[1])
 		}

@@ -224,10 +224,14 @@ code {
   color: inherit;
   font: inherit;
   text-align: left;
+}
+
+button.leaf-body {
   cursor: pointer;
 }
 
-.leaf-body:active {
+button.leaf-body:active,
+a.leaf-body:active {
   background: var(--paper-pressed);
 }
 
@@ -249,6 +253,10 @@ code {
   font-size: 1.0625rem;
   overflow-wrap: anywhere;
   white-space: pre-wrap;
+}
+
+/* Only where a tap copies all of it. */
+button.leaf-body .leaf-text {
   display: -webkit-box;
   -webkit-line-clamp: 5;
   -webkit-box-orient: vertical;

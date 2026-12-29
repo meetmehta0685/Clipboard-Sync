@@ -95,6 +95,7 @@ func TestStore(t *testing.T) {
 func TestPreview(t *testing.T) {
 	for want, c := range map[string]Clip{
 		"a b":                   {Type: protocol.Text, Data: []byte(" a\n\tb ")},
+		"\uFFFD[31mred":         {Type: protocol.Text, Data: []byte("\x1b[31mred")},
 		"éé…":                   {Type: protocol.Text, Data: []byte("ééé")},
 		"[file a.txt, 3 bytes]": {Type: protocol.File, Data: []byte("a.txt\x00abc")},
 		"[image, 4 bytes]":      {Type: protocol.Image, Data: []byte("\x89PNG")},
