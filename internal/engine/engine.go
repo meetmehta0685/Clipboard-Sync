@@ -624,6 +624,17 @@ func (e *Engine) housekeep() {
 	}
 }
 
+// ClearHistory deletes the history on this device.
+func (e *Engine) ClearHistory() error {
+	if err := e.history.Clear(); err != nil {
+		return err
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.emit("info", "history cleared") // or the tray would go on showing it
+	return nil
+}
+
 // Copy puts a clip from history back on the clipboard, or saves it again if it
 // is a file. id may be a prefix.
 func (e *Engine) Copy(id string) error {

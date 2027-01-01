@@ -81,7 +81,7 @@ func (d *daemon) handler() http.Handler {
 		}
 		return items, err
 	})
-	handle("DELETE /history", func(*http.Request) (any, error) { return nil, d.history.Clear() })
+	handle("DELETE /history", func(*http.Request) (any, error) { return nil, d.engine.ClearHistory() })
 	handle("POST /copy", func(r *http.Request) (any, error) { return nil, d.engine.Copy(r.FormValue("id")) })
 	handle("POST /send", func(r *http.Request) (any, error) {
 		data, err := io.ReadAll(http.MaxBytesReader(nil, r.Body, protocol.MaxClipSize))

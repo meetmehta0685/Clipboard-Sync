@@ -143,6 +143,16 @@ func TestEndToEnd(t *testing.T) {
 		t.Fatal("copying from history did nothing")
 	}
 
+	b.call("DELETE", "/history", nil, "", nil)
+	for cleared := false; !cleared; {
+		select {
+		case ev := <-events:
+			cleared = ev.Text == "history cleared"
+		case <-time.After(5 * time.Second):
+			t.Fatal("the tray still shows the cleared history")
+		}
+	}
+
 	a.call("DELETE", "/devices/"+c.status().Device, nil, "", nil)
 	eventually(t, "b to get the new key", func() bool { return b.status().Devices == 2 && b.status().Transports["relay"] })
 	eventually(t, "a to reconnect", func() bool { return a.status().Transports["relay"] })
